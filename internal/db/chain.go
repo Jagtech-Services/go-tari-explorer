@@ -157,11 +157,11 @@ func (d *DB) publish(ctx context.Context, expected ChainState, rows []IndexedBlo
 			return errors.New("db: genesis mismatch")
 		}
 		if !s.Initialized {
-			var legacy bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM blocks)`).Scan(&legacy); err != nil {
+			var empty bool
+			if err := tx.QueryRow(ctx, emptyHistorySQL).Scan(&empty); err != nil {
 				return err
 			}
-			if legacy {
+			if !empty {
 				return errors.New("db: unverified rows present, use a fresh shadow database")
 			}
 			if len(rows) == 0 {

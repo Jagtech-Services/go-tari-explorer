@@ -79,6 +79,7 @@ func TestRestoredOrphanBounds(t *testing.T) {
 		{"outputs", "INSERT INTO outputs(block_height,output_index) VALUES ($1,0)"},
 		{"kernels", "INSERT INTO kernels(block_height,kernel_index) VALUES ($1,0)"},
 		{"block_kernels", "INSERT INTO block_kernels(block_height) VALUES ($1)"},
+		{"output_spends", "INSERT INTO output_spends(block_height,input_index,output_hash) VALUES ($1,0,decode(repeat('a0',32),'hex'))"},
 	} {
 		t.Run(tc.table, func(t *testing.T) {
 			if _, err := d.Pool.Exec(ctx, "ALTER TABLE "+tc.table+" ALTER CONSTRAINT "+tc.table+"_block_height_fkey DEFERRABLE INITIALLY DEFERRED"); err != nil {
