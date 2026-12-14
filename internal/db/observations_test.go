@@ -151,3 +151,31 @@ func TestObservationIndexPlans(t *testing.T) {
 		}
 	}
 }
+
+func TestLatestMempoolSnapshot(t *testing.T) {
+	d := openObservationTestDB(t)
+	ctx := t.Context()
+	if result, err := d.LatestMempoolSnapshot(ctx); result != nil || err != nil {
+		t.Fatalf("empty history = %v, %v", result, err)
+	}
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	for _, snapshot := range []MempoolSnapshot{
+		{SnapshotTime: at, UnconfirmedTxs: 12},
+		{SnapshotTime: at, UnconfirmedTxs: 9, ReorgTxs: 2, UnconfirmedWeight: 1234},
+		{SnapshotTime: at.Add(-time.Second), UnconfirmedTxs: 24},
+	} {
+		if err := d.InsertMempoolSnapshot(ctx, snapshot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := d.LatestMempoolSnapshot(ctx)
+	if err != nil || got == nil || got.ID <= 0 || !got.SnapshotTime.Equal(at) ||
+		got.UnconfirmedTxs != 9 || got.ReorgTxs != 2 || got.UnconfirmedWeight != 1234 {
+		t.Fatalf("latest sample = %+v, %v", got, err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if row, err := d.LatestMempoolSnapshot(cancelled); err == nil || row != nil {
+		t.Fatalf("cancelled query returned %+v, %v", row, err)
+	}
+}

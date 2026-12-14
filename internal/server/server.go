@@ -385,6 +385,7 @@ func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
 		RecentStatsError  string
 		MempoolStats      *mempoolStatsView
 		MempoolStatsError string
+		MempoolRecordedAt *time.Time
 		AlgoGlance        []algoGlanceRow
 	}{}
 	if s.DB == nil {
@@ -454,7 +455,8 @@ func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
 		stats, err := s.Node.GetMempoolStats(ctx)
 		if err != nil {
 			log.Printf("server: front page mempool stats: %v", err)
-			data.MempoolStatsError = "mempool stats unavailable"
+			data.MempoolStatsError = "Live mempool stats unavailable"
+			data.MempoolStats, data.MempoolRecordedAt = s.recordedMempoolStats(r.Context())
 		} else {
 			v := newMempoolStatsView(stats)
 			data.MempoolStats = &v
