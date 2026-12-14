@@ -183,3 +183,24 @@ func TestListMempoolSnapshots_EmptyTable(t *testing.T) {
 		t.Fatalf("expected 0 snapshots on an empty table, got %d", len(got))
 	}
 }
+
+func TestMempoolRejectNegativeSamples(t *testing.T) {
+	d := openMempoolTestDB(t)
+	ctx := t.Context()
+	for _, s := range []MempoolSnapshot{{UnconfirmedTxs: -1}, {ReorgTxs: -1}, {UnconfirmedWeight: -1}} {
+		s.SnapshotTime = time.Now()
+		if err := d.InsertMempoolSnapshot(ctx, s); err == nil {
+			t.Error("inserted a negative observation")
+		}
+	}
+	// Simulate restoring a row that predates input validation.
+	if _, err := d.Pool.Exec(ctx, `INSERT INTO mempool_snapshots(snapshot_time,unconfirmed_weight) VALUES(now(),-1)`); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := d.ListMempoolSnapshots(ctx, nil, nil); err == nil || len(rows) > 0 {
+		t.Errorf("exposed malformed history %+v", rows)
+	}
+	if _, err := d.MempoolObservation(ctx); err == nil {
+		t.Error("advertised a malformed observation as fresh")
+	}
+}

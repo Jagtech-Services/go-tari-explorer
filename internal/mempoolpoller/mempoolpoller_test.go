@@ -154,6 +154,25 @@ func TestTick_FetchErrorPropagatesWithoutInserting(t *testing.T) {
 	}
 }
 
+// Cancel only after the last insert has actually completed. Cancelling
+// between fetch and insert can legitimately leave one more RPC than row.
+type cancelAfterInsert struct {
+	database  *db.DB
+	remaining int
+	cancel    context.CancelFunc
+}
+
+func (c *cancelAfterInsert) InsertMempoolSnapshot(ctx context.Context, s db.MempoolSnapshot) error {
+	if err := c.database.InsertMempoolSnapshot(ctx, s); err != nil {
+		return err
+	}
+	c.remaining--
+	if c.remaining == 0 {
+		c.cancel()
+	}
+	return nil
+}
+
 // TestRun_TicksUntilContextCancelled proves Run keeps calling Tick on the configured
 // interval (inserting one row per tick) until its context is cancelled, then returns
 // promptly with ctx.Err() - the same graceful-shutdown contract
@@ -162,16 +181,12 @@ func TestRun_TicksUntilContextCancelled(t *testing.T) {
 	database := openTestDB(t)
 
 	fetcher := &fakeStatsFetcher{resp: &tari_generated.MempoolStatsResponse{UnconfirmedTxs: 3}}
-	poller := New(fetcher, database)
-
-	ctx, cancel := context.WithCancel(context.Background())
-
+	const samples = 3
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	poller := New(fetcher, &cancelAfterInsert{database: database, remaining: samples, cancel: cancel})
 	done := make(chan error, 1)
 	go func() { done <- poller.Run(ctx, 10*time.Millisecond) }()
-
-	// Let a handful of ticks happen, then cancel and verify Run returns promptly.
-	time.Sleep(60 * time.Millisecond)
-	cancel()
 
 	select {
 	case err := <-done:
@@ -179,11 +194,11 @@ func TestRun_TicksUntilContextCancelled(t *testing.T) {
 			t.Fatalf("expected Run to return context.Canceled, got %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return within 2s of context cancellation")
+		t.Fatal("Run did not complete three ticks and handle cancellation within 2s")
 	}
 
-	if fetcher.calls == 0 {
-		t.Fatal("expected at least one tick to have run before cancellation")
+	if fetcher.calls != samples {
+		t.Fatalf("expected %d calls before cancellation, got %d", samples, fetcher.calls)
 	}
 
 	rows, err := database.ListMempoolSnapshots(context.Background(), nil, nil)

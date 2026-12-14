@@ -270,7 +270,7 @@ func scanBlockRow(row pgx.Row, b *Block) error {
 
 // ListBlocks returns up to limit blocks ordered by height descending, starting strictly
 // below beforeHeight (pass a very large value, e.g. math.MaxInt64, for the first page).
-// Used to drive the paginated / HTMX "load more" blocks-list page.
+// Used to drive the paginated blocks list.
 func (d *DB) ListBlocks(ctx context.Context, beforeHeight int64, limit int) ([]Block, error) {
 	rows, err := d.reader(ctx).Query(ctx, `
 		SELECT `+blockColumns+`
@@ -1119,31 +1119,26 @@ func (d *DB) BlockTimeSummary(ctx context.Context, fromHeight, toHeight uint64) 
 // isn't derivable from indexed data alone). A per-algo difficulty-over-height chart is
 // the intended stand-in; see internal/server/analysis.go's difficulty handler.
 //
-// Each field is *float64, not float64, and nil (not a pointer to 0.0) when that algo had
-// zero blocks in the bucket: AVG() over zero rows is SQL NULL, and NULL here means
-// "no data for this algo in this bucket", which is semantically distinct from "the
-// average difficulty for this algo in this bucket is exactly 0.0" (never a valid real
-// value). Coercing that NULL to 0.0 would misrepresent absence-of-data as a real
-// measurement, so it must stay a nil pointer all the way through this layer (see
-// BlockTimeBucketRow.MedianSeconds for the same *float64-for-NULL convention already
-// used elsewhere in this file).
+// Both representations are nil when no known raw target contributed.
+// The numeric fields are approximations for existing clients and plots.
+// The decimal strings carry means rounded directly to two decimal places.
 type DifficultyBucketRow struct {
-	BucketStart uint64   `json:"bucket_start"`
-	BucketEnd   uint64   `json:"bucket_end"`
-	RXM         *float64 `json:"rxm"`
-	RXT         *float64 `json:"rxt"`
-	C29         *float64 `json:"c29"`
-	SHA3X       *float64 `json:"sha3x"`
+	BucketStart  uint64   `json:"bucket_start"`
+	BucketEnd    uint64   `json:"bucket_end"`
+	RXM          *float64 `json:"rxm"`
+	RXT          *float64 `json:"rxt"`
+	C29          *float64 `json:"c29"`
+	SHA3X        *float64 `json:"sha3x"`
+	RXMDecimal   *string  `json:"rxm_decimal"`
+	RXTDecimal   *string  `json:"rxt_decimal"`
+	C29Decimal   *string  `json:"c29_decimal"`
+	SHA3XDecimal *string  `json:"sha3x_decimal"`
 }
 
-// DifficultyBucketAvg groups blocks in [fromHeight, toHeight] (inclusive) into the same
-// height buckets as AlgoBucketCounts and, per bucket, averages `difficulty` separately
-// for each of the four known pow_algo values via FILTER-clause conditional AVG (mirrors
-// AlgoBucketCounts' FILTER pattern exactly, substituting AVG(NULLIF(difficulty,0)) for COUNT(*)),
-// aggregated entirely in Postgres (never pulling raw rows into Go). A bucket/algo
-// combination with zero blocks yields SQL NULL from AVG(), scanned into that field's
-// *float64 as a nil pointer - see DifficultyBucketRow's doc comment for why that must
-// never be coerced to 0.0. bucketSize must be > 0.
+// DifficultyBucketAvg averages known raw targets per algorithm in aligned
+// height buckets. PostgreSQL sums numeric values exactly. Keep the integer
+// sums and counts separate until rounding to avoid losing the fractional
+// part of large means in AVG(numeric) or converting to float before display.
 func (d *DB) DifficultyBucketAvg(ctx context.Context, bucketSize uint64, fromHeight, toHeight uint64) ([]DifficultyBucketRow, error) {
 	if bucketSize == 0 {
 		return nil, fmt.Errorf("db: difficulty bucket avg: bucket size must be > 0")
@@ -1152,10 +1147,14 @@ func (d *DB) DifficultyBucketAvg(ctx context.Context, bucketSize uint64, fromHei
 	rows, err := d.reader(ctx).Query(ctx, `
 		SELECT
 			(height / $1) * $1 AS bucket_start,
-			AVG(NULLIF(difficulty,0)) FILTER (WHERE pow_algo = 'RXM')   AS rxm,
-			AVG(NULLIF(difficulty,0)) FILTER (WHERE pow_algo = 'RXT')   AS rxt,
-			AVG(NULLIF(difficulty,0)) FILTER (WHERE pow_algo = 'C29')   AS c29,
-			AVG(NULLIF(difficulty,0)) FILTER (WHERE pow_algo = 'SHA3X') AS sha3x
+			(SUM(difficulty) FILTER (WHERE pow_algo='RXM'))::text,
+			COUNT(*) FILTER (WHERE pow_algo='RXM' AND difficulty<>0),
+			(SUM(difficulty) FILTER (WHERE pow_algo='RXT'))::text,
+			COUNT(*) FILTER (WHERE pow_algo='RXT' AND difficulty<>0),
+			(SUM(difficulty) FILTER (WHERE pow_algo='C29'))::text,
+			COUNT(*) FILTER (WHERE pow_algo='C29' AND difficulty<>0),
+			(SUM(difficulty) FILTER (WHERE pow_algo='SHA3X'))::text,
+			COUNT(*) FILTER (WHERE pow_algo='SHA3X' AND difficulty<>0)
 		FROM blocks
 		WHERE height BETWEEN $2 AND $3
 		GROUP BY bucket_start
@@ -1169,8 +1168,22 @@ func (d *DB) DifficultyBucketAvg(ctx context.Context, bucketSize uint64, fromHei
 	var out []DifficultyBucketRow
 	for rows.Next() {
 		var r DifficultyBucketRow
-		if err := rows.Scan(&r.BucketStart, &r.RXM, &r.RXT, &r.C29, &r.SHA3X); err != nil {
+		var rxm, rxt, c29, sha3x targetAggregate
+		if err := rows.Scan(&r.BucketStart, &rxm.sum, &rxm.known, &rxt.sum, &rxt.known,
+			&c29.sum, &c29.known, &sha3x.sum, &sha3x.known); err != nil {
 			return nil, fmt.Errorf("db: difficulty bucket avg: scan: %w", err)
+		}
+		if r.RXM, r.RXMDecimal, err = rxm.mean(); err != nil {
+			return nil, err
+		}
+		if r.RXT, r.RXTDecimal, err = rxt.mean(); err != nil {
+			return nil, err
+		}
+		if r.C29, r.C29Decimal, err = c29.mean(); err != nil {
+			return nil, err
+		}
+		if r.SHA3X, r.SHA3XDecimal, err = sha3x.mean(); err != nil {
+			return nil, err
 		}
 		r.BucketEnd = r.BucketStart + bucketSize - 1
 		out = append(out, r)
@@ -1193,6 +1206,13 @@ type MempoolSnapshot struct {
 	UnconfirmedWeight int64
 }
 
+func (s MempoolSnapshot) validate() error {
+	if s.UnconfirmedTxs < 0 || s.ReorgTxs < 0 || s.UnconfirmedWeight < 0 {
+		return fmt.Errorf("db: negative mempool observation")
+	}
+	return nil
+}
+
 // InsertMempoolSnapshot inserts one new mempool_snapshots row. Unlike UpsertBlock, this
 // is a plain INSERT with no ON CONFLICT/upsert-on-key: every poll tick is a distinct
 // point-in-time observation with no natural key to upsert against, and duplicate or
@@ -1200,6 +1220,9 @@ type MempoolSnapshot struct {
 // queries group by time range, not by a unique identity - see
 // migrations/0006_mempool_snapshots.up.sql).
 func (d *DB) InsertMempoolSnapshot(ctx context.Context, s MempoolSnapshot) error {
+	if err := s.validate(); err != nil {
+		return err
+	}
 	_, err := d.Pool.Exec(ctx, `
 		INSERT INTO mempool_snapshots (snapshot_time, unconfirmed_txs, reorg_txs, unconfirmed_weight)
 		VALUES ($1, $2, $3, $4)
@@ -1225,14 +1248,16 @@ func (d *DB) ListMempoolSnapshotsLimited(ctx context.Context, from, to *time.Tim
 	return d.listMempoolSnapshots(ctx, from, to, &limit)
 }
 
+// Keep the time index usable for a prepared query even with optional bounds.
+const mempoolHistorySQL = `
+    SELECT id, snapshot_time, unconfirmed_txs, reorg_txs, unconfirmed_weight
+    FROM mempool_snapshots
+    WHERE snapshot_time BETWEEN coalesce($1::timestamptz,'-infinity'::timestamptz)
+                            AND coalesce($2::timestamptz,'infinity'::timestamptz)
+    ORDER BY snapshot_time ASC,id ASC LIMIT $3`
+
 func (d *DB) listMempoolSnapshots(ctx context.Context, from, to *time.Time, limit *int) ([]MempoolSnapshot, error) {
-	rows, err := d.reader(ctx).Query(ctx, `
-		SELECT id, snapshot_time, unconfirmed_txs, reorg_txs, unconfirmed_weight
-		FROM mempool_snapshots
-		WHERE ($1::timestamptz IS NULL OR snapshot_time >= $1)
-		  AND ($2::timestamptz IS NULL OR snapshot_time <= $2)
-		ORDER BY snapshot_time ASC,id ASC LIMIT $3
-	`, from, to, limit)
+	rows, err := d.reader(ctx).Query(ctx, mempoolHistorySQL, from, to, limit)
 	if err != nil {
 		return nil, fmt.Errorf("db: list mempool snapshots: %w", err)
 	}
@@ -1243,6 +1268,9 @@ func (d *DB) listMempoolSnapshots(ctx context.Context, from, to *time.Time, limi
 		var s MempoolSnapshot
 		if err := rows.Scan(&s.ID, &s.SnapshotTime, &s.UnconfirmedTxs, &s.ReorgTxs, &s.UnconfirmedWeight); err != nil {
 			return nil, fmt.Errorf("db: list mempool snapshots: scan: %w", err)
+		}
+		if err := s.validate(); err != nil {
+			return nil, err
 		}
 		out = append(out, s)
 	}
@@ -1265,9 +1293,10 @@ type PoolCountRow struct {
 // each pow-algo" breakdown - see RecentBlocksStats. AvgDifficulty is the mean
 // `difficulty` column value over just this algo's blocks within that same sample.
 type AlgoCountRow struct {
-	Algo          string
-	Count         int64
-	AvgDifficulty float64
+	Algo                 string
+	Count                int64
+	AvgDifficulty        float64
+	AvgDifficultyDecimal *string
 }
 
 // RecentBlocksStats is the front-page "at a glance" snapshot over the most recently
@@ -1536,24 +1565,25 @@ func (d *DB) RecentBlocksStats(ctx context.Context, limit int, mappings []PoolTa
 			LIMIT $1
 		),
 		pool_counts AS (
-			SELECT 'pool' AS kind, mapped_pool AS key, COUNT(*) AS cnt, NULL::float8 AS avg_diff
+			SELECT 'pool' AS kind, mapped_pool AS key, COUNT(*) AS cnt, NULL::text AS target_sum, 0::bigint AS known
 			FROM recent
 			GROUP BY mapped_pool
 		),
 		algo_counts AS (
-			SELECT 'algo' AS kind, pow_algo AS key, COUNT(*) AS cnt, AVG(NULLIF(difficulty,0)) AS avg_diff
+			SELECT 'algo' AS kind, pow_algo AS key, COUNT(*) AS cnt,
+				SUM(difficulty)::text AS target_sum, COUNT(NULLIF(difficulty,0)) AS known
 			FROM recent
 			GROUP BY pow_algo
 		),
 		sample_size AS (
-			SELECT 'sample' AS kind, 'n' AS key, COUNT(*) AS cnt, NULL::float8 AS avg_diff
+			SELECT 'sample' AS kind, 'n' AS key, COUNT(*) AS cnt, NULL::text AS target_sum, 0::bigint AS known
 			FROM recent
 		)
-		SELECT kind, key, cnt, avg_diff FROM pool_counts
+		SELECT kind, key, cnt, target_sum, known FROM pool_counts
 		UNION ALL
-		SELECT kind, key, cnt, avg_diff FROM algo_counts
+		SELECT kind, key, cnt, target_sum, known FROM algo_counts
 		UNION ALL
-		SELECT kind, key, cnt, avg_diff FROM sample_size
+		SELECT kind, key, cnt, target_sum, known FROM sample_size
 		ORDER BY kind, cnt DESC, key
 	`, mapped)
 
@@ -1567,19 +1597,23 @@ func (d *DB) RecentBlocksStats(ctx context.Context, limit int, mappings []PoolTa
 	for rows.Next() {
 		var kind, key string
 		var cnt int64
-		var avgDiff *float64
-		if err := rows.Scan(&kind, &key, &cnt, &avgDiff); err != nil {
+		var targets targetAggregate
+		if err := rows.Scan(&kind, &key, &cnt, &targets.sum, &targets.known); err != nil {
 			return RecentBlocksStats{}, fmt.Errorf("db: recent blocks stats: scan: %w", err)
 		}
 		switch kind {
 		case "pool":
 			out.Pools = append(out.Pools, PoolCountRow{PoolTag: key, Count: cnt})
 		case "algo":
-			var ad float64
-			if avgDiff != nil {
-				ad = *avgDiff
+			approx, decimal, err := targets.mean()
+			if err != nil {
+				return RecentBlocksStats{}, err
 			}
-			out.Algos = append(out.Algos, AlgoCountRow{Algo: key, Count: cnt, AvgDifficulty: ad})
+			row := AlgoCountRow{Algo: key, Count: cnt, AvgDifficultyDecimal: decimal}
+			if approx != nil {
+				row.AvgDifficulty = *approx
+			}
+			out.Algos = append(out.Algos, row)
 		case "sample":
 			out.SampleCount = cnt
 		}
