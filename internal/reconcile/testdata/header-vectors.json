@@ -1,0 +1,108 @@
+[
+  {
+    "network": 0,
+    "header": {
+      "hash": "ZBlKNaoUtGYcYxKrJzgPxI8pxWV1e0ZPfuQy4ImGkc4=",
+      "version": 2,
+      "height": 407918,
+      "prev_hash": "yCQ2FWhhDlO9m2XMSudiSVmrAP3i5uCYMA4z6Qh4WpQ=",
+      "timestamp": 1797205748,
+      "output_mr": "y3mcNueDBx32MIUfj6f8Gr+S601yOmo5iA1tP1j9YDU=",
+      "block_output_mr": "NgClUGzko7QDdQ4PLkmU4bVLOtNcm8U2S06YoCC68Ts=",
+      "kernel_mr": "/sPQacPXbqmRWOdo7v4KHLww296gxMgzfnjD9fjli6Q=",
+      "input_mr": "1bwH5CaYuH8omf/seJKhH9DiApLp0zEgbZSCoON6ntc=",
+      "total_kernel_offset": "nDNkWvtWA5ztOiFzEMGqGP4mwsmM/b0ai1K67yZT/Qg=",
+      "nonce": 8873754093681474950,
+      "pow": {
+        "pow_algo": 1
+      },
+      "kernel_mmr_size": 8081188,
+      "output_mmr_size": 4187866,
+      "total_script_offset": "kCrdAqmAd/4OfOKwzU2jiIp32H04Q6LgHYjuyM5TrAk=",
+      "validator_node_mr": "J32mXECyz5nbhrrtuQOj8KOFQPOpTUDIJu7Kx+J9Xfw="
+    },
+    "difficulty": 269052797730609068,
+    "reward": 9748816009,
+    "fees": 344
+  },
+  {
+    "network": 0,
+    "header": {
+      "hash": "uSwNxmJeDpr624GcWWZ/i0YTg/iS8F5dIUGAPJAukGg=",
+      "version": 2,
+      "height": 407925,
+      "prev_hash": "kHfB/5Az07IIXSJgXGOBVOawj0dCcP6V4F3X6DznO5Y=",
+      "timestamp": 1797206944,
+      "output_mr": "y3lQ75nSo/l1/MWzp+Y3aAOAHamLVGJ72+65ZyMcMYg=",
+      "block_output_mr": "Kd3CV6F9ZqFrYLZhO8Mf2VZ8QVwsG0Qlm9DC/tXU3Ws=",
+      "kernel_mr": "rpUrzPJll0MpLajW2kFjeKDbKdLlHkCMrn+GjiyGYWE=",
+      "input_mr": "6cdxdlZ1AqSJB4qn8w48KWge3wVymfhbu9n6r3Kz15A=",
+      "total_kernel_offset": "BXWkbIRHPi4fUXnu1IrFGzUiy4AzmaRU0HPFWgCUWQ4=",
+      "nonce": 3548104917756454149,
+      "pow": {
+        "pow_algo": 3,
+        "pow_data": "4iYxACRvGeT4awp4SX9RAG0+XLPZB+7sBaFmHjWdFdtGUNfg7AGUH/GPdCTD7JRg1q1TFvexKr+KV70a/GpaWostB66xbSlvtllD19DWRZ5YE9VbZdx+zFpQMNWIKEYYyEVbShkajCBRZ4RPa04UeI3wk7rCT3g3M4Iic6X06imDG74Ba8WpNc15uw9lJ6Vs7YfyEB73MMMD"
+      },
+      "kernel_mmr_size": 8081216,
+      "output_mmr_size": 4188155,
+      "total_script_offset": "axsyo5fwjVUOhedo11fUcBRyNWecYXPmmxAOiHBhjwc=",
+      "validator_node_mr": "J32mXECyz5nbhrrtuQOj8KOFQPOpTUDIJu7Kx+J9Xfw="
+    },
+    "difficulty": 186437,
+    "reward": 9748766207,
+    "fees": 10525
+  },
+  {
+    "network": 38,
+    "header": {
+      "hash": "sN26ktpngX5aeyRGlMkrHYnzngbsj7VxX4yCyuHaCPI=",
+      "version": 2,
+      "height": 1108404,
+      "prev_hash": "GIzATyvsqgpvTlN7xrV5qwaVJULNMelLoIDUVjxbsas=",
+      "timestamp": 1797208513,
+      "output_mr": "2Pc/7/fzFj34YnogN2YyZHZaiVPwUrQpM+bC7sWKtP4=",
+      "block_output_mr": "+lCvBBG4MJyxz1PYSMU6DUapV8yKepXXHahLUgsk1zM=",
+      "kernel_mr": "3gGRK6vVVmsC+Cg6WRdjUm0bd0yZ5QOmkmiWbL3D67Q=",
+      "input_mr": "ISzm9ff8Z9y3OyqKehFARwOsohCnx13p5Q2RTJ+ZQsI=",
+      "total_kernel_offset": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "nonce": 48366472966561064,
+      "pow": {
+        "pow_algo": 1
+      },
+      "kernel_mmr_size": 1144446,
+      "output_mmr_size": 1443720,
+      "total_script_offset": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "validator_node_mr": "J32mXECyz5nbhrrtuQOj8KOFQPOpTUDIJu7Kx+J9Xfw="
+    },
+    "difficulty": 71391802,
+    "reward": 5267461378,
+    "fees": 0
+  },
+  {
+    "network": 38,
+    "header": {
+      "hash": "Y3Q6AmK7V64vRs0MFykRY+glrpsf/nAe51WE6yHxJwM=",
+      "version": 2,
+      "height": 99065,
+      "prev_hash": "7pZwECFbf7vmDB0c+b1aHsZsiS1Zd0mK2Z84+RgndeM=",
+      "timestamp": 1756195200,
+      "output_mr": "JFdhBX1EDwzzrvG5dh6frBe2xI8sLhPwm7oMB6M8GeM=",
+      "block_output_mr": "hNiQKTwbaNz65yyDqTGCe5TKVVRbu6mNHGVs6QMSL9k=",
+      "kernel_mr": "4VsQR2fLDxNyYcxvLeiP0QMCT7WG67VlSNyG4+PMO8w=",
+      "input_mr": "ISzm9ff8Z9y3OyqKehFARwOsohCnx13p5Q2RTJ+ZQsI=",
+      "total_kernel_offset": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "nonce": 5399785606777263558,
+      "pow": {
+        "pow_algo": 3,
+        "pow_data": "mv0rAKfkDHjM6wEcbqBhbNw2HqtlR33wDjEeliRh9LrEbsudUBhdnOZEnTRmHqYYrbWVgBPHYmjFXqxPE8wLTMeJIC27S6tqZwnr9x40KJ9OkRYMsiyJQbihcaa9coq3tFHu5FzKobtMcYsQLGt0nAWe0LSR4lA35EIaA/+v5bgB26zQr6YpRxE4cKs2LxvF96FYNL+wQvQD"
+      },
+      "kernel_mmr_size": 101157,
+      "output_mmr_size": 410954,
+      "total_script_offset": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      "validator_node_mr": "J32mXECyz5nbhrrtuQOj8KOFQPOpTUDIJu7Kx+J9Xfw="
+    },
+    "difficulty": 4,
+    "reward": 12789319100,
+    "fees": 0
+  }
+]

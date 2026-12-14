@@ -1,0 +1,18 @@
+{
+  "pow": {
+    "pow_algo": 1,
+    "pow_data": "YXMgSSBzaXAgbXkgZHJpbmssIHRob3VnaHRzIG9mIGVzbWVyYWxkYSBjb25zdW1lIG15IG1pbmQsIGxpa2UgYSByZWZyZXNoaW5nIG5vdXJpc2hpbmcgZHJhdWdodCBUaGUgTmV3IFlvcmsgVGltZXMgLCAyMDAwLzAxLzAxIExvcmVtIElwc3VtIExvcmVtIGlwc3VtIGRvbG9yIHNpdCBhbWV0LCBjb25zZWN0ZXR1ciBhZGlwaXNjaW5nIGVsaXQsIHNlZCBkbyBlaXVzbW9kIHRlbXBvciBpbmNpZGlkdW50IHV0IGxhYm9yZSBldCBkb2xvcmUgbWFnbmEgYWxpcXVhLiBVdCBlbmltIGFkIG1pbmltIHZlbmlhbSwgcXVpcyBub3N0cnVkIGV4ZXJjaXRhdGlvbiB1bGxhbWNvIGxhYm9yaXMgbmlzaSB1dCBhbGlxdWlwIGV4IGVhIGNvbW1vZG8gY29uc2VxdWF0LiBEdWlzIGF1dGUgaXJ1cmUgZG9sb3IgaW4gcmVwcmVoZW5kZXJpdCBpbiB2b2x1cHRhdGUgdmVsaXQgZXNzZSBjaWxsdW0gZG9sb3JlIGV1IGZ1Z2lhdCBudWxsYSBwYXJpYXR1ci4gRXhjZXB0ZXVyIHNpbnQgb2NjYWVjYXQgY3VwaWRhdGF0IG5vbiBwcm9pZGVudCwgc3VudCBpbiBjdWxwYSBxdWkgb2ZmaWNpYSBkZXNlcnVudCBtb2xsaXQgYW5pbSBpZCBlc3QgbGFib3J1bS4="
+  },
+  "prev_hash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+  "total_script_offset": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+  "total_kernel_offset": "rBwsCZp9oHfPOpan7gFl0DoCln3lyQfQxw8LzKnWqAo=",
+  "timestamp": 1746770400,
+  "kernel_mmr_size": 314,
+  "output_mmr_size": 481,
+  "nonce": 0,
+  "validator_node_mr": "J32mXECyz5nbhrrtuQOj8KOFQPOpTUDIJu7Kx+J9Xfw=",
+  "kernel_mr": "kUArETGRFIRd185eXBkdq4b4hhR1FUN8sVSeyMCCBg4=",
+  "input_mr": "FqStNOzKwSy6/jq0SMosDQ38zNIwmGZ7xlMNowUm+z0=",
+  "output_mr": "qHFHD+/WDhwmi+6sWRjHmXBz4bvVxYkDBqy/5XuFMp8=",
+  "block_output_mr": "qy3P39KRl8QYOKP9T6skE1V490HMIWFM21dVVMdRNCQ="
+}
