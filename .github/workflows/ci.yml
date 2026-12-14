@@ -9,6 +9,26 @@ permissions:
   contents: read
 
 jobs:
+  monitoring:
+    name: Prometheus rule tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check rules and alert transitions
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive=prometheus-3.17.0.linux-amd64
+          expected=9a73a05033c76ccec9dba2285eabdd897d347186908fa79417356f915fdb9427
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/prometheus/prometheus/releases/download/v3.17.0/$archive.tar.gz" \
+            --output "$RUNNER_TEMP/prometheus.tar.gz"
+          echo "$expected  $RUNNER_TEMP/prometheus.tar.gz" | sha256sum --check -
+          tar -xzf "$RUNNER_TEMP/prometheus.tar.gz" -C "$RUNNER_TEMP" "$archive/promtool"
+          "$RUNNER_TEMP/$archive/promtool" check rules monitoring/explorer.rules.yml
+          "$RUNNER_TEMP/$archive/promtool" test rules monitoring/explorer.test.yml
+
   build-test:
     name: Build and race tests (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-latest
@@ -34,6 +54,8 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Check module metadata
+        run: go mod tidy -diff
       - name: Build
         run: go build ./...
       - name: Vet

@@ -1,0 +1,140 @@
+groups:
+  - name: tari-explorer
+    interval: 15s
+    rules:
+      - alert: TariExplorerScrapeMissing
+        expr: |
+          up{job="tari-explorer"} == 0
+          or absent(up{job="tari-explorer"})
+          or (up{job="tari-explorer"} == 1 unless explorer_ready{job="tari-explorer"})
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: Explorer metrics are unavailable
+
+      - alert: TariExplorerIndexCheckFailed
+        expr: explorer_index_check_success{job="tari-explorer"} == 0
+        for: 30s
+        labels: { severity: critical }
+        annotations:
+          summary: Check database access, schema and indexed tip consistency
+
+      - alert: TariExplorerQuarantined
+        expr: explorer_quarantined{job="tari-explorer"} == 1
+        labels: { severity: critical }
+        annotations:
+          summary: Explorer quarantined, remove from service and preserve evidence
+
+      - alert: TariExplorerNotReady
+        expr: |
+          explorer_ready{job="tari-explorer",bootstrap!="true"} == 0
+          unless explorer_quarantined == 1
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: Explorer remains outside readiness
+
+      - alert: TariExplorerVerificationMissing
+        expr: |
+          explorer_verification_present{job="tari-explorer",bootstrap!="true"} == 0
+          and explorer_index_initialized == 1
+          unless explorer_quarantined == 1
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: Published checkpoint has no verification time
+
+      - alert: TariExplorerVerificationStale
+        expr: |
+          (
+            time() - explorer_last_verified_seconds{job="tari-explorer",bootstrap!="true"} > 60
+            or explorer_last_verified_seconds{job="tari-explorer",bootstrap!="true"} - time() > 5
+          ) unless explorer_quarantined == 1
+        for: 15s
+        labels: { severity: warning }
+        annotations:
+          summary: Index verification is too old or clocks disagree
+
+      # A successful scrape can still omit an opted-in feed. Build the
+      # expected poller labels per reachable target. A reported query
+      # failure already has its own alert and suppresses sample gauges.
+      - alert: TariExplorerPollerMetricsMissing
+        expr: |
+          (
+            label_replace(up{job="tari-explorer",monitor_mempool="true"} == 1, "poller", "mempool", "job", ".+")
+            or label_replace(up{job="tari-explorer",monitor_templates="true"} == 1, "poller", "template", "job", ".+")
+          )
+          and ignoring(poller) explorer_ready{job="tari-explorer"}
+          unless (
+            explorer_poller_query_success{job="tari-explorer"} == 0
+            or (
+              explorer_poller_query_success{job="tari-explorer"} == 1
+              and (
+                count without(algo) (explorer_poller_sample_present{job="tari-explorer",poller="mempool",algo="all"}) == 1
+                or count without(algo) (explorer_poller_sample_present{job="tari-explorer",poller="template",algo=~"RXM|RXT|SHA3X|C29"}) == 4
+              )
+              unless ignoring(algo) (
+                explorer_poller_sample_present{job="tari-explorer"} == 1
+                unless explorer_poller_last_sample_seconds{job="tari-explorer"}
+              )
+            )
+          )
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: Incomplete {{ $labels.poller }} metrics on a reachable explorer
+
+      - alert: TariExplorerPollerQueryFailed
+        expr: |
+          explorer_poller_query_success{job="tari-explorer",monitor_mempool="true",poller="mempool"} == 0
+          or explorer_poller_query_success{job="tari-explorer",monitor_templates="true",poller="template"} == 0
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: Cannot read {{ $labels.poller }} poller observations
+
+      - alert: TariExplorerPollerSampleMissing
+        expr: |
+          explorer_poller_sample_present{job="tari-explorer",monitor_mempool="true",poller="mempool"} == 0
+          or explorer_poller_sample_present{job="tari-explorer",monitor_templates="true",poller="template"} == 0
+        for: 1m
+        labels: { severity: warning }
+        annotations:
+          summary: Missing {{ $labels.poller }} sample ({{ $labels.algo }})
+
+      - alert: TariExplorerPollerSampleStale
+        expr: |
+          time() - explorer_poller_last_sample_seconds{job="tari-explorer",monitor_mempool="true",poller="mempool"} > 90
+          or time() - explorer_poller_last_sample_seconds{job="tari-explorer",monitor_templates="true",poller="template"} > 15
+          or explorer_poller_last_sample_seconds{job="tari-explorer",monitor_mempool="true",poller="mempool"} - time() > 5
+          or explorer_poller_last_sample_seconds{job="tari-explorer",monitor_templates="true",poller="template"} - time() > 5
+        for: 30s
+        labels: { severity: warning }
+        annotations:
+          summary: Old or future {{ $labels.poller }} sample ({{ $labels.algo }})
+
+      # A failed query suppresses the sample series. Neither the failed-query
+      # nor the missing-sample timer alone covers an outage alternating between
+      # the two. Keep a separate timer per opted-in feed, independent of cause.
+      - alert: TariExplorerPollerUnavailable
+        expr: |
+          (
+            label_replace(up{job="tari-explorer",monitor_mempool="true"} == 1, "poller", "mempool", "job", ".+")
+            or label_replace(up{job="tari-explorer",monitor_templates="true"} == 1, "poller", "template", "job", ".+")
+          )
+          and ignoring(poller) explorer_ready{job="tari-explorer"}
+          unless (
+            explorer_poller_query_success{job="tari-explorer"} == 1
+            and ignoring(algo) (
+              explorer_poller_sample_present{job="tari-explorer"} == 1
+              and (explorer_poller_last_sample_seconds{job="tari-explorer"} - time() <= 5)
+              and (
+                time() - explorer_poller_last_sample_seconds{job="tari-explorer",poller="mempool",algo="all"} <= 90
+                or time() - explorer_poller_last_sample_seconds{job="tari-explorer",poller="template",algo=~"RXM|RXT|SHA3X|C29"} <= 15
+              )
+            )
+          )
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: No usable {{ $labels.poller }} sample for two minutes

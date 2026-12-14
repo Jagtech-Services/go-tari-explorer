@@ -19,7 +19,7 @@ Instructions for AI coding agents (OpenCode, Claude Code, or any `agents.md`-com
 - `internal/poolattr` — structured pool-attribution logic, rebuilt (not ported verbatim) from `go-tari-grpc-lib/cmd/blockWinners/main.go`. Returns a `BlockAttribution` struct instead of printing. Known pool prefixes live in a table (`prefixTable`) — add new pools there, not as another `if`/`HasPrefix` chain.
 - `internal/db` — Postgres access + a small hand-rolled embedded-SQL migration runner (see doc comment in `db.go` for why this isn't golang-migrate yet).
 - `internal/indexer` — walks blocks via `nodeclient`, attributes via `poolattr`, publishes complete ranges through `db.Publish`. Keep unverified legacy rows quarantined. Use `internal/repair` for guarded field changes and `indexer -mode=audit` for local consistency checks.
-- `internal/server` — minimal `net/http` + `html/template` server; HTMX (CDN script tag, no build step) drives the blocks-list "load more" pagination.
+- `internal/server` — minimal `net/http` + `html/template` server; paginate with full-page links so each view shows one chain snapshot and its own coverage.
 - `internal/config` — env var / CLI flag resolution with local-dev defaults. No hardcoded secrets.
 - `cmd/indexer` — CLI entrypoint for the indexer (`-mode=backfill|follow`).
 - `cmd/server` — CLI entrypoint for the HTTP UI.
