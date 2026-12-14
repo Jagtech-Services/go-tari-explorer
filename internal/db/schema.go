@@ -130,6 +130,10 @@ const publicationSchemaSQL = `
       AND (i.indnkeyatts<2 OR i.indclass[1] IN (SELECT oid FROM pg_opclass WHERE opcdefault))
  )
  SELECT current_setting('session_replication_role') <> 'replica' AND EXISTS (
+   SELECT FROM pg_attribute a
+   WHERE a.attrelid='chain_state'::regclass AND a.attname='singleton'
+     AND a.attnotnull AND NOT a.atthasdef AND NOT a.attisdropped
+ ) AND EXISTS (
    SELECT FROM pg_constraint p
    WHERE p.conrelid='chain_state'::regclass AND p.contype='c'
      AND p.conname='chain_state_pending_tip' AND p.convalidated AND p.conenforced

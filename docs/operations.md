@@ -47,7 +47,7 @@ During append, the reader can keep two pages in flight. Each page pins bodies, t
 With no checkpoint, the first write and the serving path both require empty `blocks`, `kernels`, `outputs`, `output_spends` and `block_kernels` tables. A partial data-only restore can leave orphan rows even when all constraints look valid again. On refusal, preserve the copy for diagnosis and use a new database or repeat the full restore. Do not delete individual rows to force a bootstrap.
 
 1. Inventory the old interval. Preserve an immutable backup, restore result, binary, configuration, revision, chain tip and sampled discrepancies. Stop the old writers before freezing a final snapshot. Label disputed history and keep it out of routing.
-2. For pre-checkpoint history, provision a fresh empty database on the intended version. For a verified 0012 or 0013 checkpoint, restore a copy and follow the [upgrade procedure](#checkpoint-upgrade-and-rollback) below. Start a single indexing writer. The server, pollers and indexer normally run embedded migrations at startup. A session advisory lock serializes migration runners. Each migration and its full-name ledger record share a transaction. The two `0003` filenames are separate entries. Migration 0012 converts several bigint columns to numeric, adds indexes and introduces a checkpoint. It can rewrite tables and take exclusive locks.
+2. For pre-checkpoint history, provision a fresh empty database on the intended version. For a verified 0012, 0013 or 0014 checkpoint, restore a copy and follow the [upgrade procedure](#checkpoint-upgrade-and-rollback) below. Start a single indexing writer. The server, pollers and indexer normally run embedded migrations at startup. A session advisory lock serializes migration runners. Each migration and its full-name ledger record share a transaction. The two `0003` filenames are separate entries. Migration 0012 converts several bigint columns to numeric, adds indexes and introduces a checkpoint. It can rewrite tables and take exclusive locks.
 3. Run `indexer -mode=backfill -from=0`, or use the documented archival floor. CLI `-to=0` means the observed tip. A bounded range ending below that tip stays in syncing state. Each page is committed atomically. After interruption, inspect `chain_state`, confirm the genesis and published hash, then resume at the next height or replay an overlapping range. If the tip moved during a full backfill, catch up to a verified head before requesting `reconcile -full`. Freeze all writers before comparison. A prepend must meet the current interval. Resolve a changed branch with follow before resuming.
 4. Run `indexer -mode=audit` against the candidate. The local read-only scan checks schema, boundaries, unique block hashes, links, algorithm, child counts and positions, coinbase presence and basic measurement invariants. It can be expensive. Run after restoration, before cutover and periodically off peak. Alert on nonzero exit. Audit reports inconsistencies and leaves data unchanged.
 5. Run the [read-only comparison](reconcile.md) for every height and parent against an independent archival source. Compare full child counts, rewards from emission plus fees, raw and adjusted targets and achieved scores. Reconcile searches, pool labels and aggregate totals. Keep a dated manifest of results and all missing historical observations. Neither a consistent local audit nor a current tip proves historical agreement with another node.
@@ -61,24 +61,31 @@ Migration `0013_pending_tip` adds `pending_height`, `pending_hash` and `pending_
 
 Migration `0014_payment_index` adds the input count to each block and appends the output hash, payment reference and minimum value promise to each output. The `output_spends` table follows the consuming block so rolling back a suffix removes even spends of very old outputs. Existing blocks have a NULL input count. A zero count means the body was checked and had no spends. The migration builds indexes and validates constraints on existing tables under lock. Time it on the restored copy, including the [extra storage](retention.md#payment-storage), WAL and backup space. Drain all older processes before the migration. A previous writer cannot maintain these columns.
 
+Migration `0015_explicit_checkpoint` removes the default on the checkpoint's `singleton` key. Current publishers supply it explicitly. An older indexer can replace outputs without their payment references while leaving every block marked covered. Its implicit checkpoint insert now fails with SQLSTATE `23502` and PostgreSQL rolls back the entire transaction, including the replaced children. A current reader rejects a restored default. This guard covers checkpoint publication. Older readers, pollers, repair commands and direct updates can still run in some combinations. Isolate the upgraded database from all previous processes and their database roles.
+
 1. Drain the old server, indexer, repair commands and pollers. Back up the database and migration ledger, restore to an isolated copy and confirm that only the intended network is present. Keep the original binaries and database together for rollback. Mixed writer versions can lose fork-choice information.
 2. Start one upgraded writer against the copy. Verify the ledger and checkpoint below. Inspect a stopped or read-only snapshot again after catch-up. A pending head requires an empty local work field and a null verification time. Require nonempty local work and a verification timestamp for a complete peer comparison. A zero pending height, empty pending hash and empty pending work mean no pending head.
 3. Refresh [payment coverage](#payment-coverage) from archive bodies. Before returning readers, run the audit, peer comparison and acceptance steps above. Diagnose a failed comparison from the frozen evidence. Do not edit work or quarantine fields by hand.
 
 ```sql
 SELECT version FROM schema_migrations
-WHERE version IN ('0013_pending_tip', '0014_payment_index') ORDER BY version;
+WHERE version IN ('0013_pending_tip', '0014_payment_index', '0015_explicit_checkpoint') ORDER BY version;
+-- Require one row with is_nullable = 'NO' and no default.
+SELECT is_nullable, column_default FROM information_schema.columns
+WHERE table_schema = current_schema() AND table_name = 'chain_state' AND column_name = 'singleton';
 SELECT start_height, tip_height, tip_hash, genesis_hash, revision, verified_at,
        accumulated_work, pending_height, pending_hash, pending_work,
        quarantine_reason <> '' AS quarantined
 FROM chain_state WHERE singleton;
 ```
 
-For rollback, withdraw the candidate and route to a previously verified stack if it still meets its own readiness checks. After any payment rows have been indexed, restore the matched backup and binaries. To undo an **unused 0014** on a stopped isolated copy with no later migration, run the following from the repository root with `psql`. The script aborts if it would discard indexed payment data. Confirm that the 0013 binary can audit the copy before returning it to service.
+For rollback, withdraw the candidate and route to a previously verified stack if it still meets its own readiness checks. After any payment rows have been indexed, restore the matched backup and binaries. To undo **0015 and an unused 0014 together** on a stopped isolated copy with no later migration, run the following from the repository root with `psql`. The whole transaction must abort if it would discard indexed payment data. Keep the checkpoint guard in place on populated candidates. If an old indexer fails on the singleton key, stop it and run the current audit. If earlier mixed writes reached the database before the guard was installed, check the child rows against archive bodies and refresh affected heights. Coverage counters alone can miss lost references. Confirm that the 0013 binary can audit the copy before returning it to service.
 
 ```sql
 \set ON_ERROR_STOP on
 BEGIN;
+\i internal/db/migrations/0015_explicit_checkpoint.down.sql
+DELETE FROM schema_migrations WHERE version = '0015_explicit_checkpoint';
 \i internal/db/migrations/0014_payment_index.down.sql
 DELETE FROM schema_migrations WHERE version = '0014_payment_index';
 COMMIT;
