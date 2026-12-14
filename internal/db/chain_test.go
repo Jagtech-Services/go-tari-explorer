@@ -37,6 +37,33 @@ func isolatedSchema(t *testing.T, base *DB) *DB {
 	return &DB{Pool: pool}
 }
 
+func installBefore(t *testing.T, d *DB, before string) {
+	t.Helper()
+	ctx := t.Context()
+	if _, err := d.Pool.Exec(ctx, "CREATE TABLE schema_migrations(version text primary key, applied_at timestamptz not null default now())"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := fs.Glob(migrationFS, "migrations/*.up.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range entries {
+		if f >= "migrations/"+before {
+			break
+		}
+		q, err := migrationFS.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Pool.Exec(ctx, string(q)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.Pool.Exec(ctx, "INSERT INTO schema_migrations(version) VALUES($1)", strings.TrimSuffix(strings.TrimPrefix(f, "migrations/"), ".up.sql")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestConcurrentMigrations(t *testing.T) {
 	ctx := context.Background()
 	base := openTestDB(t)
@@ -45,28 +72,7 @@ func TestConcurrentMigrations(t *testing.T) {
 			d := isolatedSchema(t, base)
 			if legacy {
 				// Install the actual previous release, including its two distinct 0003 names.
-				if _, err := d.Pool.Exec(ctx, "CREATE TABLE schema_migrations(version text primary key, applied_at timestamptz not null default now())"); err != nil {
-					t.Fatal(err)
-				}
-				entries, err := fs.Glob(migrationFS, "migrations/*.up.sql")
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, f := range entries {
-					if f >= "migrations/0012" {
-						break
-					}
-					q, err := migrationFS.ReadFile(f)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if _, err := d.Pool.Exec(ctx, string(q)); err != nil {
-						t.Fatal(err)
-					}
-					if _, err := d.Pool.Exec(ctx, "INSERT INTO schema_migrations(version) VALUES($1)", strings.TrimSuffix(strings.TrimPrefix(f, "migrations/"), ".up.sql")); err != nil {
-						t.Fatal(err)
-					}
-				}
+				installBefore(t, d, "0012")
 				if err := upsertBlock(ctx, d.Pool, Block{Height: 42, Hash: "legacy", PowAlgo: "RXM"}); err != nil {
 					t.Fatal(err)
 				}
@@ -285,5 +291,38 @@ func TestBoundedTimeWindowAndMissingAlgorithm(t *testing.T) {
 	current, err := d.CurrentDifficultyPerAlgo(ctx)
 	if err != nil || len(current) != 2 || current[0].Algo != "RXM" || current[0].Height != 9 || current[1].Algo != "SHA3X" || current[1].Height != 13 {
 		t.Fatalf("latest %+v: %v", current, err)
+	}
+}
+
+func TestShorterReplacementRequiresWorkingCascade(t *testing.T) {
+	ctx := t.Context()
+	d := isolatedSchema(t, openTestDB(t))
+	if err := d.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	original := []IndexedBlock{fixture(10, "a", "p"), fixture(11, "b", "a"), fixture(12, "c", "b")}
+	if err := d.Publish(ctx, ChainState{}, original, nil, "g", "10"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := d.ChainState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate drift after startup without needing superuser privileges.
+	if _, err := d.Pool.Exec(ctx, "ALTER TABLE outputs DROP CONSTRAINT outputs_block_height_fkey"); err != nil {
+		t.Fatal(err)
+	}
+	from := uint64(11)
+	err = d.Publish(ctx, before, []IndexedBlock{fixture(11, "x", "a")}, &from, "g", "11")
+	if err == nil || !strings.Contains(err.Error(), "unsafe suffix replacement") {
+		t.Fatalf("wanted failed publication guard, got %v", err)
+	}
+	after, err := d.ChainState(ctx)
+	if err != nil || after.Height != before.Height || after.Hash != before.Hash || after.Revision != before.Revision {
+		t.Fatalf("moved checkpoint %+v, %v", after, err)
+	}
+	var intact bool
+	if err := d.Pool.QueryRow(ctx, `SELECT count(*)=2 FROM blocks b JOIN outputs o ON o.block_height=b.height WHERE b.hash IN ('b','c')`).Scan(&intact); err != nil || !intact {
+		t.Fatalf("lost original branch: %v", err)
 	}
 }

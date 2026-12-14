@@ -10,10 +10,10 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"math/big"
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/nodeclient"
@@ -34,24 +34,46 @@ type Indexer struct {
 	GenesisHash     string
 	BootstrapHeight uint64
 	MaxReorgDepth   uint64
+	// PageSize bounds an individual archive read. Reorg pages are
+	// validated together and still publish in a single transaction.
+	PageSize uint64
+	// Prefetch overlaps two disjoint pages only while appending from one archive.
+	Prefetch bool
 }
 
 func New(node *nodeclient.Client, database *db.DB) *Indexer {
-	return &Indexer{Node: node, DB: database, MaxReorgDepth: DefaultMaxReorgDepth}
+	return &Indexer{Node: node, DB: database, MaxReorgDepth: DefaultMaxReorgDepth, PageSize: BatchSize}
 }
 
 func (ix *Indexer) peers(ctx context.Context, s db.ChainState) ([]*nodeclient.Candidate, error) {
 	if !s.Initialized && s.Quarantined {
 		return nil, errors.New("indexer: unverified legacy history requires a fresh shadow database")
 	}
-	genesis := ix.GenesisHash
+	genesis, err := ResolveGenesis(ix.Node.ExpectedNetwork, ix.GenesisHash)
+	if err != nil {
+		return nil, err
+	}
 	if s.Initialized {
 		if genesis != "" && genesis != s.GenesisHash {
 			return nil, errors.New("indexer: configured genesis differs from database")
 		}
 		genesis = s.GenesisHash
 	}
-	return ix.Node.Candidates(ctx, genesis)
+	peers, err := ix.Node.Candidates(ctx, genesis)
+	if err != nil {
+		return nil, err
+	}
+	if spec := publicGenesis(peers[0].GenesisHash); spec != nil && spec.network != peers[0].Network {
+		return nil, errors.New("indexer: public genesis conflicts with node network")
+	}
+	return peers, nil
+}
+
+func (ix *Indexer) checkPageSize() error {
+	if ix.PageSize == 0 || ix.PageSize > BatchSize {
+		return fmt.Errorf("indexer: page size must be between 1 and %d", BatchSize)
+	}
+	return nil
 }
 
 // Backfill permits appending, prepending or refreshing a contiguous range. It
@@ -79,7 +101,7 @@ func (ix *Indexer) backfillPeers(ctx context.Context, s db.ChainState) ([]*nodec
 		if err := checkWork(s, peers[0]); err != nil {
 			return nil, err
 		}
-		anchor, err := peers[0].ListHeaders(ctx, s.Height, s.Height)
+		anchor, err := sameHeadHeaders(ctx, peers, s.Height, s.Height)
 		if err != nil {
 			return nil, err
 		}
@@ -91,6 +113,9 @@ func (ix *Indexer) backfillPeers(ctx context.Context, s db.ChainState) ([]*nodec
 }
 
 func (ix *Indexer) backfill(ctx context.Context, from, to uint64, tip bool) error {
+	if err := ix.checkPageSize(); err != nil {
+		return err
+	}
 	s, err := ix.DB.ChainState(ctx)
 	if err != nil {
 		return err
@@ -144,15 +169,15 @@ func (ix *Indexer) backfill(ctx context.Context, from, to uint64, tip bool) erro
 		originalStart := s.Start
 		end := s.Start
 		for end > from {
-			first := end - min(end-from, BatchSize)
-			if err := ix.publish(ctx, s, peers, first, end-1, nil); err != nil {
+			first := end - min(end-from, ix.PageSize)
+			if err := ix.publish(ctx, s, peers, first, end-1, nil, nil); err != nil {
 				return err
 			}
 			end = first
 			if end == from && to < originalStart {
 				return nil
 			}
-			if err := advance(end-from <= BatchSize); err != nil {
+			if err := advance(end-from <= ix.PageSize); err != nil {
 				return err
 			}
 			if s.Start != first {
@@ -161,14 +186,26 @@ func (ix *Indexer) backfill(ctx context.Context, from, to uint64, tip bool) erro
 		}
 		from = originalStart
 	}
+	var ahead *archiveReader
+	if ix.Prefetch {
+		ahead = &archiveReader{size: ix.PageSize, end: to}
+		defer ahead.close()
+	}
 	for from <= to {
-		last := min(to, from+BatchSize-1)
-		if err := ix.publish(ctx, s, peers, from, last, nil); err != nil {
+		// Never share a queued range with a fallback or a reorg.
+		var reader *archiveReader
+		if len(peers) == 1 && peers[0].Tip.Metadata.PrunedHeight == 0 && (!s.Initialized || from > s.Height) {
+			reader = ahead
+		} else {
+			ahead.close()
+		}
+		last := min(to, from+ix.PageSize-1)
+		if err := ix.publish(ctx, s, peers, from, last, nil, reader); err != nil {
 			return err
 		}
 		from = last + 1
 		if from <= to {
-			if err := advance(to-from < BatchSize); err != nil {
+			if err := advance(to-from < ix.PageSize); err != nil {
 				return err
 			}
 		}
@@ -176,22 +213,25 @@ func (ix *Indexer) backfill(ctx context.Context, from, to uint64, tip bool) erro
 	return nil
 }
 
+func peerAnchor(peer *nodeclient.Candidate) db.WorkAnchor {
+	m := peer.Tip.Metadata
+	return db.WorkAnchor{Height: m.BestBlockHeight, Hash: hex.EncodeToString(m.BestBlockHash), Work: hex.EncodeToString(m.AccumulatedDifficulty)}
+}
+
 // A fully observed tip has immutable cumulative work. A lagging peer may
 // reappear after a heavier fork has disappeared, so require positive evidence
 // of progress before releasing a disputed checkpoint.
 func checkWork(s db.ChainState, peer *nodeclient.Candidate) error {
-	if s.Work == "" {
+	anchor := s.WorkAnchor()
+	if anchor.Work == "" {
 		return nil
 	}
-	previous, ok := new(big.Int).SetString(s.Work, 16)
-	if !ok {
-		return errors.New("indexer: invalid stored cumulative difficulty")
-	}
-	m := peer.Tip.Metadata
-	same := m.BestBlockHeight == s.Height && hex.EncodeToString(m.BestBlockHash) == s.Hash
-	cmp := peer.Work().Cmp(previous)
-	if cmp == 0 && !same || cmp > 0 && same {
+	cmp, err := peerAnchor(peer).Compare(anchor)
+	if errors.Is(err, db.ErrConflictingWork) {
 		return nodeclient.ErrConflictingTips
+	}
+	if err != nil {
+		return err
 	}
 	if cmp < 0 || s.Quarantined && cmp == 0 {
 		return errors.New("indexer: insufficient accumulated work to establish a canonical tip")
@@ -203,6 +243,9 @@ func checkWork(s db.ChainState, peer *nodeclient.Candidate) error {
 // or one complete reorg. More is true while the follower should catch up
 // immediately. Each retry starts with a fresh peer and checkpoint observation.
 func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
+	if err := ix.checkPageSize(); err != nil {
+		return false, err
+	}
 	if ix.MaxReorgDepth > MaxReorgDepthLimit {
 		return false, fmt.Errorf("indexer: reorg depth exceeds %d", MaxReorgDepthLimit)
 	}
@@ -242,7 +285,7 @@ func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
 			return false, ix.hold(ctx, s, errors.New("indexer: tip below verified coverage"))
 		}
 		overlap := min(best, s.Height)
-		headers, err := peer.ListHeaders(ctx, overlap, overlap)
+		headers, err := sameHeadHeaders(ctx, peers, overlap, overlap)
 		if err != nil {
 			return false, err
 		}
@@ -262,15 +305,17 @@ func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
 		if best < s.Height || observed != s.Hash {
 			// Shorter branches and replacements at equal height require a strict
 			// work advantage. A partial catch-up has no comparable tip score.
-			if best <= s.Height && s.Work == "" {
+			// Before migration 0013, an incomplete import retained no work.
+			// Greater height alone never authorizes discarding that interval.
+			if s.WorkAnchor().Work == "" {
 				return false, ix.hold(ctx, s, errors.New("indexer: no comparable work for competing branch"))
 			}
-			fork, err := ix.forkStart(ctx, s, peer, overlap)
+			fork, err := ix.forkStart(ctx, s, peers, headers[0].Header)
 			if err != nil {
 				return false, ix.hold(ctx, s, err)
 			}
-			last := min(best, s.Height+BatchSize)
-			if err := ix.publish(ctx, s, peers, fork, last, &fork); err != nil {
+			last := min(best, s.Height+ix.PageSize)
+			if err := ix.publish(ctx, s, peers, fork, last, headers[0].Header, nil); err != nil {
 				return false, ix.hold(ctx, s, err)
 			}
 			log.Printf("indexer: replaced canonical suffix from=%d old_tip=%d new_tip=%d", fork, s.Height, last)
@@ -278,8 +323,8 @@ func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
 		}
 		from = s.Height + 1
 	}
-	last := min(best, from+BatchSize-1)
-	if err := ix.publish(ctx, s, peers, from, last, nil); err != nil {
+	last := min(best, from+ix.PageSize-1)
+	if err := ix.publish(ctx, s, peers, from, last, nil, nil); err != nil {
 		return false, err
 	}
 	return last < best, nil
@@ -293,81 +338,169 @@ func (ix *Indexer) hold(ctx context.Context, s db.ChainState, cause error) error
 	return errors.Join(cause, ix.DB.Quarantine(ctx, s, "Unresolved canonical chain divergence"))
 }
 
-func (ix *Indexer) forkStart(ctx context.Context, s db.ChainState, p *nodeclient.Candidate, overlap uint64) (uint64, error) {
-	floor := max(s.Start, s.Height-min(s.Height, ix.MaxReorgDepth))
-	if floor < overlap {
-		headers, err := p.ListHeaders(ctx, floor, overlap-1)
-		if err != nil {
-			return 0, err
-		}
-		for i := len(headers) - 1; i >= 0; i-- {
-			h := headers[i].Header
-			local, err := ix.DB.GetBlock(ctx, h.Height)
-			if err != nil {
-				return 0, err
-			}
-			if local.Hash == hex.EncodeToString(h.Hash) {
-				return h.Height + 1, nil
-			}
-		}
+// Prefer peers advertising the selected head. A lagging archive may serve
+// historical bodies only after corroboration by the leader. Every failed
+// attempt discards all its rows. Replacements require a same-head peer.
+func (ix *Indexer) publish(ctx context.Context, s db.ChainState, peers []*nodeclient.Candidate, first, last uint64, replacement *tari_generated.BlockHeader, reader *archiveReader) error {
+	var truncate *uint64
+	if replacement != nil {
+		truncate = &first
 	}
-	return 0, fmt.Errorf("indexer: no common ancestor inside coverage and reorg limit %d", ix.MaxReorgDepth)
-}
-
-// publish retries a complete range on another eligible peer advertising the
-// same head. Neither a partial response nor a successful enrichment can be
-// reused across host changes. SQL errors are never treated as peer failures.
-func (ix *Indexer) publish(ctx context.Context, s db.ChainState, peers []*nodeclient.Candidate, first, last uint64, truncate *uint64) error {
+	boundaries, err := ix.boundaries(ctx, s, first, last, truncate != nil)
+	if err != nil {
+		return err
+	}
 	var errs []error
 	head := peers[0].Tip.Metadata
 	for _, peer := range peers {
 		m := peer.Tip.Metadata
 		if m.BestBlockHeight != head.BestBlockHeight || !bytes.Equal(m.BestBlockHash, head.BestBlockHash) {
-			continue
+			if truncate != nil || m.BestBlockHeight >= head.BestBlockHeight || m.BestBlockHeight < first {
+				continue
+			}
 		}
 		if m.PrunedHeight > first {
 			errs = append(errs, fmt.Errorf("indexer: height %d below peer archive floor %d", first, m.PrunedHeight))
 			continue
 		}
-		rows, err := readRange(ctx, peer, first, last)
+		rows, err := ix.readRange(ctx, peer, peers, first, last, boundaries, reader)
 		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
-		var work string
-		if last == m.BestBlockHeight {
-			if rows[len(rows)-1].Block.Hash != hex.EncodeToString(m.BestBlockHash) {
+		if replacement != nil {
+			if err := checkReplacement(ctx, peer, rows, replacement); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
+		anchor := peerAnchor(peers[0])
+		if last == head.BestBlockHeight {
+			if rows[len(rows)-1].Block.Hash != anchor.Hash {
 				errs = append(errs, errors.New("indexer: tip hash changed"))
 				continue
 			}
-			work = hex.EncodeToString(m.AccumulatedDifficulty)
-		} else if truncate == nil && s.Initialized && last <= s.Height && s.Height == m.BestBlockHeight && s.Hash == hex.EncodeToString(m.BestBlockHash) {
-			work = hex.EncodeToString(m.AccumulatedDifficulty)
+		} else if truncate != nil || !s.Initialized || s.Height != anchor.Height || s.Hash != anchor.Hash {
+			return ix.DB.PublishPending(ctx, s, rows, truncate, peer.GenesisHash, anchor)
 		}
-		return ix.DB.Publish(ctx, s, rows, truncate, peer.GenesisHash, work)
+		return ix.DB.Publish(ctx, s, rows, truncate, peer.GenesisHash, anchor.Work)
 	}
 	return fmt.Errorf("indexer: cannot verify [%d,%d]: %w", first, last, errors.Join(errs...))
 }
 
-func readRange(ctx context.Context, peer *nodeclient.Candidate, first, last uint64) ([]db.IndexedBlock, error) {
+func (ix *Indexer) readRange(ctx context.Context, peer *nodeclient.Candidate, peers []*nodeclient.Candidate, first, last uint64, boundaries neighbors, reader *archiveReader) ([]db.IndexedBlock, error) {
+	archiveEnd := peer.Tip.Metadata.BestBlockHeight
+	var suffix []*nodeclient.Candidate
+	if archiveEnd < last {
+		suffix = suffixSources(peers, archiveEnd+1)
+		if len(suffix) == 0 {
+			return nil, fmt.Errorf("indexer: no selected-head peer covers height %d", archiveEnd+1)
+		}
+	}
+	spec := publicGenesis(peer.GenesisHash)
+	prev, err := boundaries.predecessor(ctx, peer, first, spec)
+	if err != nil {
+		return nil, err
+	}
 	rows := make([]db.IndexedBlock, 0, last-first+1)
-	for start := first; start <= last; start += BatchSize {
-		verified, err := peer.GetVerifiedRange(ctx, start, min(last, start+BatchSize-1))
+	for start := first; start <= last; {
+		// Complete the archive prefix before requesting a disjoint suffix.
+		// Keep each body/target/header sequence on one checked candidate.
+		end := min(last, start+ix.PageSize-1)
+		var verified []nodeclient.VerifiedBlock
+		if start > archiveEnd {
+			verified, err = readSuffix(ctx, suffix, start, end)
+		} else {
+			end = min(end, archiveEnd)
+			verified, err = reader.page(ctx, peer, start, end)
+			if err == nil && archiveEnd < peers[0].Tip.Metadata.BestBlockHeight {
+				err = checkArchiveHeaders(ctx, peer, peers, start, end, verified)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
 		for _, v := range verified {
+			if v.Block.Header.Height == 0 {
+				if err := checkGenesis(v.Block, peer.GenesisHash, spec); err != nil {
+					return nil, err
+				}
+			}
 			row, err := project(v)
 			if err != nil {
 				return nil, err
 			}
+			if err := checkParent(prev, row.Block, spec); err != nil {
+				return nil, err
+			}
+			prev = row.Block
 			rows = append(rows, row)
+		}
+		start = end + 1
+	}
+	if boundaries.successor != nil {
+		if err := checkParent(prev, *boundaries.successor, spec); err != nil {
+			return nil, err
 		}
 	}
 	return rows, nil
 }
 
+// A lagging archive can finish partway through a page. Choose among all
+// peers on the selected head that retained the first missing body.
+func suffixSources(peers []*nodeclient.Candidate, first uint64) []*nodeclient.Candidate {
+	var sources []*nodeclient.Candidate
+	for _, p := range peers {
+		m := p.Tip.Metadata
+		if bytes.Equal(m.BestBlockHash, peers[0].Tip.Metadata.BestBlockHash) && m.PrunedHeight <= first {
+			sources = append(sources, p)
+		}
+	}
+	return sources
+}
+
+func readSuffix(ctx context.Context, sources []*nodeclient.Candidate, from, to uint64) ([]nodeclient.VerifiedBlock, error) {
+	var errs []error
+	for _, p := range sources {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		rows, err := p.GetVerifiedRange(ctx, from, to)
+		if err == nil {
+			return rows, nil
+		}
+		errs = append(errs, err)
+	}
+	return nil, fmt.Errorf("indexer: no verified suffix [%d,%d]: %w", from, to, errors.Join(errs...))
+}
+
+// Header data survives pruning. Compare the complete prefix, including
+// its endpoint, without requiring equal confirmation depth on both peers.
+func checkArchiveHeaders(ctx context.Context, archive *nodeclient.Candidate, peers []*nodeclient.Candidate, first, last uint64, rows []nodeclient.VerifiedBlock) error {
+	tip := archive.Tip.Metadata
+	if last == tip.BestBlockHeight && !bytes.Equal(rows[len(rows)-1].Header.Header.Hash, tip.BestBlockHash) {
+		return errors.New("indexer: archive tip changed during fetch")
+	}
+	headers, err := sameHeadHeaders(ctx, peers, first, last)
+	if err != nil {
+		return fmt.Errorf("indexer: corroborate archive headers: %w", err)
+	}
+	for i, h := range headers {
+		v := rows[i].Header
+		if !proto.Equal(h.Header, v.Header) || h.Difficulty != v.Difficulty || h.Reward != v.Reward || h.NumTransactions != v.NumTransactions {
+			return fmt.Errorf("indexer: archive and leader disagree at %d", h.Header.Height)
+		}
+	}
+	return nil
+}
+
 func (ix *Indexer) Follow(ctx context.Context, pollInterval time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ix.checkPageSize(); err != nil {
+		return err
+	}
 	if pollInterval <= 0 {
 		return errors.New("indexer: poll interval must be positive")
 	}
@@ -406,7 +539,8 @@ func project(v nodeclient.VerifiedBlock) (db.IndexedBlock, error) {
 		return db.IndexedBlock{}, fmt.Errorf("indexer: missing coinbase or kernel at %d", header.Height)
 	}
 	for _, k := range kernels {
-		if len(k.GetExcessSig().GetSignature()) != 32 || len(k.GetExcessSig().GetPublicNonce()) != 32 {
+		if len(k.GetHash()) != 32 || len(k.GetExcess()) != 32 ||
+			len(k.GetExcessSig().GetSignature()) != 32 || len(k.GetExcessSig().GetPublicNonce()) != 32 {
 			return db.IndexedBlock{}, fmt.Errorf("indexer: incomplete kernel at %d", header.Height)
 		}
 	}

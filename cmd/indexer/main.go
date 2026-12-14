@@ -8,7 +8,6 @@ import (
 	"log"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -24,6 +23,9 @@ func main() {
 	mode := flag.String("mode", "follow", `Indexing mode: backfill, follow (default) or audit (read-only local consistency check)`)
 	from := flag.Uint64("from", 0, "Inclusive backfill start or first follow height on an empty database")
 	to := flag.Uint64("to", 0, "Backfill mode: ending height (inclusive). 0 (default) means \"current chain tip\"")
+	size := flag.Uint64("batch-size", indexer.BatchSize, "Heights per verified node request (1–20)")
+	prefetch := flag.Bool("prefetch", false, "Backfill only: read one page ahead on a single unpruned archive during append")
+	archiveTimeout := flag.Duration("archive-timeout", nodeclient.DefaultArchiveTimeout, "Backfill only: deadline per verified page from a pinned node (maximum 30s)")
 	pollInterval := flag.Duration("poll-interval", 30*time.Second, "Follow mode: how often to check for new blocks")
 	network := flag.String("network", os.Getenv("TARI_EXPLORER_NETWORK"), "Expected Tari network byte, decimal (0 MainNet, 16 LocalNet, 38 Esmeralda)")
 	genesis := flag.String("genesis-hash", os.Getenv("TARI_EXPLORER_GENESIS_HASH"), "Trusted 64-character hex genesis hash. Set this or -network")
@@ -34,6 +36,10 @@ func main() {
 	allowLocal := flag.Bool("allow-unsynced-localnet", allow, "Allow a peerless LocalNet fixture only after checking its network byte")
 	depth := flag.Uint64("max-reorg-depth", indexer.DefaultMaxReorgDepth, "Maximum covered suffix to replace automatically (0 disables, maximum 1000)")
 	flag.Parse()
+	if *size == 0 || *size > indexer.BatchSize || *archiveTimeout <= 0 || *archiveTimeout > nodeclient.MaxArchiveTimeout ||
+		*mode != "backfill" && (*prefetch || *archiveTimeout != nodeclient.DefaultArchiveTimeout) {
+		log.Fatal("indexer: invalid batch size, prefetch or archive timeout for this mode")
+	}
 	if *depth > indexer.MaxReorgDepthLimit || *pollInterval <= 0 {
 		log.Fatal("indexer: invalid reorg depth or polling interval")
 	}
@@ -62,6 +68,10 @@ func main() {
 		log.Fatal(err)
 	}
 
+	trusted, err := indexer.ResolveGenesis(expected, *genesis)
+	if err != nil {
+		log.Fatal(err)
+	}
 	hosts := config.ParseHostList(*nodeHosts)
 	node, err := nodeclient.New(hosts)
 	if err != nil {
@@ -70,13 +80,18 @@ func main() {
 	defer node.Close()
 	node.ExpectedNetwork = expected
 	node.AllowUnsyncedLocalNet = *allowLocal
+	if *mode == "backfill" {
+		node.ArchiveTimeout = *archiveTimeout
+	}
 
 	if err := database.Migrate(ctx); err != nil {
 		log.Fatalf("indexer: migrate: %v", err)
 	}
 
 	ix := indexer.New(node, database)
-	ix.GenesisHash = strings.ToLower(*genesis)
+	ix.GenesisHash = trusted
+	ix.PageSize = *size
+	ix.Prefetch = *prefetch
 	ix.MaxReorgDepth = *depth
 	ix.BootstrapHeight = *from
 

@@ -6,6 +6,20 @@ import (
 	"fmt"
 )
 
+// A restore can leave child rows beyond the checkpoint even if the
+// catalog lists foreign keys. A scan driven by blocks misses those rows.
+// Ask for each extreme directly. A generic plan for NOT EXISTS(height < $1)
+// can do a full scan on every hit when the bound has no exceptions.
+// Empty child tables are valid. $1 and $2 are inclusive.
+const validChildBounds = `(
+ coalesce((SELECT min(block_height) FROM kernels) >= $1,true)
+ AND coalesce((SELECT max(block_height) FROM kernels) <= $2,true)
+ AND coalesce((SELECT min(block_height) FROM outputs) >= $1,true)
+ AND coalesce((SELECT max(block_height) FROM outputs) <= $2,true)
+ AND coalesce((SELECT min(block_height) FROM block_kernels) >= $1,true)
+ AND coalesce((SELECT max(block_height) FROM block_kernels) <= $2,true)
+)`
+
 // AuditCoverage checks a restored or running database in one read-only
 // snapshot. It cannot attest to the source of a cryptographically valid fork.
 // Compare its boundaries and hashes with a separate archival peer as well.
@@ -21,8 +35,15 @@ func (d *DB) AuditCoverage(ctx context.Context) (ChainState, error) {
 		if err != nil {
 			return err
 		}
-		if !s.Initialized || s.Quarantined {
+		if !s.Initialized || s.Quarantined || s.Start > s.Height {
 			return errors.New("db: no active verified interval")
+		}
+		var contained bool
+		if err := q.QueryRow(ctx, "SELECT "+validChildBounds, s.Start, s.Height).Scan(&contained); err != nil {
+			return fmt.Errorf("db: audit child bounds: %w", err)
+		}
+		if !contained {
+			return errors.New("db: child rows outside the indexed interval")
 		}
 		var count, distinct uint64
 		var bad *int64
