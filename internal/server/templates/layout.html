@@ -94,6 +94,6 @@
 </body>
 </html>
 {{define "coverage"}}
-<p role="status">{{if .Initialized}}Indexed heights {{.Start}}–{{.Height}} · {{indexStatus .}}{{with .VerifiedAt}} · last verified {{.UTC.Format "2006-01-02 15:04:05 UTC"}}{{end}}{{else}}Index coverage has not been verified{{end}} · <a href="/api/ready">Sync status</a></p>
+<p role="status">{{if .Index.Initialized}}Indexed heights {{.Index.Start}}–{{.Index.Height}} · {{.IndexStatus}}{{with .Index.VerifiedAt}} · last verified {{.UTC.Format "2006-01-02 15:04:05 UTC"}}{{end}}{{else}}Index coverage has not been verified{{end}} · <a href="/api/ready">Sync status</a></p>
 {{end}}
 {{define "table-hint"}}<p class="table-hint">Scroll horizontally to see all columns in wide tables.</p>{{end}}

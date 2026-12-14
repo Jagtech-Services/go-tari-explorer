@@ -1008,6 +1008,9 @@ type BlockTimeBucketRow struct {
 // Read one extra height to include the first in-range delta. Check both
 // height and parent hash before using the ordered predecessor. An unbounded
 // self-join can scan the entire chain even for a small recent window.
+// Preserve fractional precision before converting the aggregates to float64.
+// For large deviations PostgreSQL rounds STDDEV_SAMP(bigint) to as few
+// as eight fractional digits even when all deltas are exact seconds.
 const blockTimeDeltasCTE = `
  WITH adjacent AS (
   SELECT height, "timestamp", prev_hash,
@@ -1045,9 +1048,9 @@ func (d *DB) BlockTimeDeltaBuckets(ctx context.Context, bucketSize uint64, fromH
 	rows, err := d.reader(ctx).Query(ctx, blockTimeDeltasCTE+`
 		SELECT
 			(height / $3) * $3 AS bucket_start,
-			AVG(delta_seconds) AS mean_seconds,
+			AVG(delta_seconds::numeric(40,20)) AS mean_seconds,
 			PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY delta_seconds) AS median_seconds,
-			STDDEV_SAMP(delta_seconds) AS stddev_seconds,
+			STDDEV_SAMP(delta_seconds::numeric(40,20)) AS stddev_seconds,
 			MAX(delta_seconds) AS max_seconds,
 			COUNT(delta_seconds) AS sample_count
 		FROM deltas
@@ -1092,9 +1095,9 @@ func (d *DB) BlockTimeSummary(ctx context.Context, fromHeight, toHeight uint64) 
 	var r BlockTimeSummaryRow
 	err := d.reader(ctx).QueryRow(ctx, blockTimeDeltasCTE+`
 		SELECT
-			AVG(delta_seconds),
+			AVG(delta_seconds::numeric(40,20)),
 			PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY delta_seconds),
-			STDDEV_SAMP(delta_seconds),
+			STDDEV_SAMP(delta_seconds::numeric(40,20)),
 			MAX(delta_seconds),
 			COUNT(delta_seconds)
 		FROM deltas

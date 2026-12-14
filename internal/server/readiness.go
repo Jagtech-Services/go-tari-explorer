@@ -53,6 +53,17 @@ func unavailable(w http.ResponseWriter, r *http.Request) {
 	pageError(w, r, "Index unavailable. Please try again later.", 503)
 }
 
+// A verification can expire during a range scan or live lookup. Preserve
+// the status already attached to this snapshot in every rendered view.
+type coverageView struct {
+	Index       db.ChainState
+	IndexStatus string
+}
+
+func responseCoverage(w http.ResponseWriter, st db.ChainState) coverageView {
+	return coverageView{Index: st, IndexStatus: w.Header().Get("X-Index-Status")}
+}
+
 func setCoverage(w http.ResponseWriter, st db.ChainState) {
 	w.Header().Set("X-Index-Status", indexStatus(st))
 	if st.Initialized {

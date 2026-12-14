@@ -146,3 +146,26 @@ func TestSearchOutageAndPartialReferences(t *testing.T) {
 		}
 	}
 }
+
+func TestChartUsesSnapshotStatus(t *testing.T) {
+	d := openTestDB(t)
+	s, e := New(d, nil, "", txsearch.New(d, nil), nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// The snapshot began before the verification deadline. Simulate a
+	// scan finishing after it without delaying the test or changing clocks.
+	expired := time.Now().Add(-maxVerificationAge - time.Millisecond)
+	st := db.ChainState{Initialized: true, Work: "01", VerifiedAt: &expired, Revision: 19}
+	if indexStatus(st) != "stale" {
+		t.Fatal("fixture should have expired")
+	}
+	req := httptest.NewRequest("GET", "/analysis/difficulty?from=1&to=2&bucket_size=1", nil)
+	req = req.WithContext(context.WithValue(req.Context(), stateKey{}, st))
+	w := httptest.NewRecorder()
+	w.Header().Set("X-Index-Status", "verified")
+	s.handleAnalysisChart(w, req)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Index verified · heights 0 to 0 · revision 19") {
+		t.Fatalf("body and snapshot status diverged, code %d", w.Code)
+	}
+}
