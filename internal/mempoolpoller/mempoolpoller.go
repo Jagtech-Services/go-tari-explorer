@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
@@ -82,6 +83,13 @@ func (p *Poller) Tick(ctx context.Context) error {
 		return fmt.Errorf("mempoolpoller: get mempool stats: %w", err)
 	}
 
+	// The live RPC exposes uint64. Reject a missing or unrepresentable
+	// sample before narrowing into PostgreSQL integer and bigint. A wrapped
+	// value can look like a genuine observation of an empty mempool.
+	if stats == nil || stats.UnconfirmedTxs > math.MaxInt32 || stats.ReorgTxs > math.MaxInt32 ||
+		stats.UnconfirmedWeight > math.MaxInt64 {
+		return fmt.Errorf("mempoolpoller: missing stats or counters outside storage range")
+	}
 	snapshot := db.MempoolSnapshot{
 		SnapshotTime:      p.now(),
 		UnconfirmedTxs:    int32(stats.GetUnconfirmedTxs()),

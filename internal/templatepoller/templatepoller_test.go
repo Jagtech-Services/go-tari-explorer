@@ -307,3 +307,31 @@ func TestRun_TicksUntilContextCancelled(t *testing.T) {
 		t.Fatal("expected at least one tick to have run before cancellation")
 	}
 }
+
+// A slow or unavailable algorithm can consume several seconds. Each row
+// should describe when that algorithm's response became available.
+func TestTickTimestampsEachSuccessfulResponse(t *testing.T) {
+	start := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	f := &fakeFetcher{resp: map[tari_generated.PowAlgo_PowAlgos]*tari_generated.NewBlockTemplateResponse{}}
+	for _, m := range algoMappings {
+		f.resp[m.RPCAlgo] = &tari_generated.NewBlockTemplateResponse{
+			NewBlockTemplate: &tari_generated.NewBlockTemplate{Header: &tari_generated.NewBlockHeaderTemplate{PrevHash: make([]byte, 32), Height: 1000}},
+			MinerData:        &tari_generated.MinerData{TargetDifficulty: 111, Reward: 5000},
+		}
+	}
+	sink := &fakeSnapshotUpserter{}
+	p := New(f, sink)
+	p.Now = func() time.Time { return start.Add(time.Duration(f.calls) * 4 * time.Second) }
+	if _, err := p.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.rows) != 4 {
+		t.Fatalf("got %d snapshots", len(sink.rows))
+	}
+	for i, r := range sink.rows {
+		want := start.Add(time.Duration(i+1) * 4 * time.Second)
+		if !r.RecordedAt.Equal(want) {
+			t.Errorf("%s observation at %v, want %v", r.Algo, r.RecordedAt, want)
+		}
+	}
+}

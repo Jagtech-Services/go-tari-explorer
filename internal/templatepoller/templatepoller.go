@@ -84,7 +84,6 @@ func (p *Poller) now() time.Time {
 
 // Tick polls all four algorithms independently and reports new heights.
 func (p *Poller) Tick(ctx context.Context) (inserted int, err error) {
-	now := p.now()
 	var firstErr error
 
 	for _, m := range algoMappings {
@@ -111,7 +110,7 @@ func (p *Poller) Tick(ctx context.Context) (inserted int, err error) {
 			Height:           int64(resp.GetNewBlockTemplate().GetHeader().GetHeight()),
 			TargetDifficulty: resp.GetMinerData().GetTargetDifficulty(),
 			Reward:           resp.GetMinerData().GetReward(),
-			RecordedAt:       now,
+			RecordedAt:       p.now(), // Age each algorithm from its own successful response.
 		}
 		ok, uerr := p.DB.UpsertTemplateDifficultySnapshot(ctx, snapshot)
 		if uerr != nil {
