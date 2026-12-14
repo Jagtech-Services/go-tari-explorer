@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,9 +89,10 @@ func TestConcurrentMigrations(t *testing.T) {
 					t.Error(err)
 				}
 			}
-			var n int
-			if err := d.Pool.QueryRow(ctx, "SELECT count(*) FROM schema_migrations WHERE version LIKE '0003%'").Scan(&n); err != nil || n != 2 {
-				t.Fatalf("0003 count %d: %v", n, err)
+			want := migrationVersions(t)
+			var got []string
+			if err := d.Pool.QueryRow(ctx, `SELECT array_agg(version ORDER BY version COLLATE "C") FROM schema_migrations`).Scan(&got); err != nil || !slices.Equal(got, want) {
+				t.Fatalf("migration ledger %q, want %q: %v", got, want, err)
 			}
 			s, err := d.ChainState(ctx)
 			if err != nil || s.Quarantined != legacy || s.Initialized {
