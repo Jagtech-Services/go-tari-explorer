@@ -12,12 +12,14 @@ import (
 // A successful read with no sample returns (nil, nil). A zero transaction
 // count is still a real sample. Poll order need not match insertion order.
 const mempoolObservationSQL = `
- SELECT snapshot_time,unconfirmed_txs,reorg_txs,unconfirmed_weight
+ SELECT id,snapshot_time,unconfirmed_txs,reorg_txs,unconfirmed_weight
  FROM mempool_snapshots ORDER BY snapshot_time DESC,id DESC LIMIT 1`
 
-func (d *DB) MempoolObservation(ctx context.Context) (*time.Time, error) {
+// LatestMempoolSnapshot returns the newest validated aggregate or nil for
+// an empty history. A failed validation must not silently select an older row.
+func (d *DB) LatestMempoolSnapshot(ctx context.Context) (*MempoolSnapshot, error) {
 	var s MempoolSnapshot
-	err := d.reader(ctx).QueryRow(ctx, mempoolObservationSQL).Scan(&s.SnapshotTime, &s.UnconfirmedTxs, &s.ReorgTxs, &s.UnconfirmedWeight)
+	err := d.reader(ctx).QueryRow(ctx, mempoolObservationSQL).Scan(&s.ID, &s.SnapshotTime, &s.UnconfirmedTxs, &s.ReorgTxs, &s.UnconfirmedWeight)
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}
@@ -25,6 +27,14 @@ func (d *DB) MempoolObservation(ctx context.Context) (*time.Time, error) {
 		return nil, err
 	}
 	if err := s.validate(); err != nil {
+		return nil, err
+	}
+	return &s, nil
+}
+
+func (d *DB) MempoolObservation(ctx context.Context) (*time.Time, error) {
+	s, err := d.LatestMempoolSnapshot(ctx)
+	if err != nil || s == nil {
 		return nil, err
 	}
 	return &s.SnapshotTime, nil

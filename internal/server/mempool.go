@@ -19,10 +19,8 @@ import (
 	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
 )
 
-// mempoolStatsView adapts a live tari_generated.MempoolStatsResponse for template
-// rendering - shared by /mempool's full stat-grid (handleMempool) and the front
-// page's condensed summary (handleBlocksList in server.go), since both show exactly
-// the same three aggregate numbers.
+// mempoolStatsView holds the three aggregate counters. Only the homepage
+// can show a recorded sample, with its own timestamp and explicit warning.
 type mempoolStatsView struct {
 	UnconfirmedTxs    uint64
 	ReorgTxs          uint64
@@ -40,6 +38,28 @@ func newMempoolStatsView(stats *tari_generated.MempoolStatsResponse) mempoolStat
 		ReorgTxs:          stats.GetReorgTxs(),
 		UnconfirmedWeight: stats.GetUnconfirmedWeight(),
 	}
+}
+
+// Match the mempool freshness threshold in the alert rules. Fetch only after
+// the live call fails, outside the block snapshot and on a separate short budget.
+const maxMempoolSampleAge = 90 * time.Second
+
+func (s *Server) recordedMempoolStats(ctx context.Context) (*mempoolStatsView, *time.Time) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer cancel()
+	row, err := s.DB.LatestMempoolSnapshot(ctx)
+	if err != nil || row == nil {
+		return nil, nil
+	}
+	at := row.SnapshotTime.UTC()
+	if age := time.Since(at); age < 0 || age > maxMempoolSampleAge {
+		return nil, nil
+	}
+	return &mempoolStatsView{
+		UnconfirmedTxs:    uint64(row.UnconfirmedTxs),
+		ReorgTxs:          uint64(row.ReorgTxs),
+		UnconfirmedWeight: uint64(row.UnconfirmedWeight),
+	}, &at
 }
 
 // mempoolTxView adapts one live tari_generated.Transaction (as returned by

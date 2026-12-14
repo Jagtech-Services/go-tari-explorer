@@ -57,19 +57,22 @@
 </div>
 
 <div class="glance-row">
-    {{if .MempoolStatsError}}
-    <p style="color:#ff8080;">{{.MempoolStatsError}}</p>
-    {{else}}
-    <div class="table-scroll" role="region" aria-label="Mempool statistics" tabindex="0">
+    {{if .MempoolStats}}
+    <div class="table-scroll" role="region" aria-label="{{if .MempoolRecordedAt}}Recorded mempool statistics{{else}}Mempool statistics{{end}}" tabindex="0">
     <table class="glance-table">
+        {{with .MempoolRecordedAt}}
+        <caption><strong>{{$.MempoolStatsError}}.</strong> Recorded sample from <time datetime="{{.Format "2006-01-02T15:04:05.999999Z"}}">{{.Format "2006-01-02 15:04:05 UTC"}}</time></caption>
+        {{end}}
         <thead><tr><th>Unconfirmed</th><th>Reorg</th><th>Weight</th></tr></thead>
         <tbody>
         <tr><td>{{.MempoolStats.UnconfirmedTxs}}</td><td>{{.MempoolStats.ReorgTxs}}</td><td>{{.MempoolStats.UnconfirmedWeightDisplay}}</td></tr>
         </tbody>
     </table>
     </div>
+    {{else}}
+    <p style="color:#ff8080;">{{.MempoolStatsError}}</p>
     {{end}}
-    <p><a href="/mempool">Mempool details &raquo;</a></p>
+    <p><a href="/mempool">Mempool details &raquo;</a>{{if .MempoolStatsError}} · <a href="/mempool/history">Recorded history</a>{{end}}</p>
 </div>
 
 {{end}}
