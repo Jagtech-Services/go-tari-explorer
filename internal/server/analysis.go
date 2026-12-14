@@ -95,11 +95,10 @@ func (s *Server) handleAnalysisIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 type analysisViewData struct {
-	Title               string
-	ImgSrc              template.URL
-	Params              analysisParams
-	Index               db.ChainState
-	IndexStatus         string
+	Title  string
+	ImgSrc template.URL
+	Params analysisParams
+	coverageView
 	Summary             *blockTimeSummaryView
 	Difficulty, Rewards bool
 	Table               *analysisTableView
@@ -175,8 +174,7 @@ func (s *Server) handleAnalysisChart(w http.ResponseWriter, r *http.Request) {
 	}
 	pngOnly := strings.HasSuffix(r.URL.Path, ".png")
 	name := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/analysis/"), ".png")
-	state := requestState(r)
-	data := analysisViewData{Params: p, Index: state, IndexStatus: indexStatus(state)}
+	data := analysisViewData{Params: p, coverageView: responseCoverage(w, requestState(r))}
 	chart, err := s.analysisChart(r, name, &data, pngOnly)
 	if err != nil {
 		log.Printf("server: analysis %s: %v", name, err)

@@ -11,7 +11,7 @@
 
 {{if .Searched}}
     {{if not .Observed.IsZero}}
-    {{template "coverage" .Index}}
+    {{template "coverage" .}}
     {{if .PaymentStart}}<p class="empty-note">Payment references are indexed from height {{.PaymentStart}} through {{.Index.Height}}.</p>
     {{else if .Index.Initialized}}<p class="empty-note">Payment reference coverage is incomplete. Pruned nodes can miss older payments.</p>{{end}}
     {{end}}

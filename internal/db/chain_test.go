@@ -326,3 +326,33 @@ func TestShorterReplacementRequiresWorkingCascade(t *testing.T) {
 		t.Fatalf("lost original branch: %v", err)
 	}
 }
+
+func TestLargeTimeDeltasKeepSamplePrecision(t *testing.T) {
+	d := openTestDB(t)
+	ctx := t.Context()
+	for i, ts := range []int64{1000, 1000, 51000} {
+		b := Block{Height: uint64(i), Hash: fmt.Sprint(i + 1), PrevHash: fmt.Sprint(i), Timestamp: ts, PowAlgo: "RXM"}
+		if err := d.UpsertBlock(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := d.BlockTimeDeltaBuckets(ctx, 3, 0, 2)
+	if err != nil || len(rows) != 1 || rows[0].SampleCount != 2 {
+		t.Fatalf("bucket rows %+v: %v", rows, err)
+	}
+	summary, err := d.BlockTimeSummary(ctx, 0, 2)
+	if err != nil || summary.SampleCount != 2 {
+		t.Fatalf("summary %+v: %v", summary, err)
+	}
+	// Sample deviation for 0 and 50,000 seconds. PostgreSQL's unscaled
+	// bigint aggregate rounds large deviations before float conversion.
+	want := math.Sqrt(1_250_000_000)
+	for name, got := range map[string]*float64{"bucket": rows[0].StdDevSeconds, "summary": summary.StdDev} {
+		if got == nil {
+			t.Fatalf("%s missing deviation", name)
+		}
+		if math.Abs(*got-want) > math.Nextafter(want, math.Inf(1))-want {
+			t.Errorf("%s deviation %.17g, want %.17g", name, *got, want)
+		}
+	}
+}

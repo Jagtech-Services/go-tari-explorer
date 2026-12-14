@@ -1,7 +1,7 @@
 {{define "title"}}Block {{.Block.Height}} · Tari explorer{{end}}
 {{define "content"}}
 <h2>Block {{.Block.Height}}</h2>
-{{template "coverage" .State}}
+{{template "coverage" .}}
 <table class="metadata" aria-label="Block details">
     <tr><th>Height</th><td>{{.Block.Height}}</td></tr>
     <tr><th>Hash</th><td>{{.Block.Hash}}</td></tr>

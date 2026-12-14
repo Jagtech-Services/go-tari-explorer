@@ -41,7 +41,7 @@ func lookupParam(r *http.Request, key string) (string, bool) {
 }
 
 type searchView struct {
-	Index                              db.ChainState
+	coverageView
 	IndexUnavailable                   bool
 	PaymentStart                       *uint64
 	TxStateURL                         string
@@ -84,6 +84,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) (searchView, int
 			w.Header().Set("X-Index-Status", "unavailable")
 		} else {
 			setCoverage(w, data.Index)
+			data.coverageView = responseCoverage(w, data.Index)
 		}
 	}
 	result := data.Result
@@ -287,7 +288,7 @@ func (s *Server) handleAPISearch(w http.ResponseWriter, r *http.Request) {
 	hit, st := data.Result, data.Index
 	out := apiSearchResult{
 		Query: data.Query, Found: hit.Found, IndexedOnly: data.IndexedOnly, Partial: hit.Partial,
-		ObservedAt: data.Observed, IndexStatus: w.Header().Get("X-Index-Status"), IndexVerifiedAt: st.VerifiedAt, PaymentStart: data.PaymentStart,
+		ObservedAt: data.Observed, IndexStatus: data.IndexStatus, IndexVerifiedAt: st.VerifiedAt, PaymentStart: data.PaymentStart,
 		Kind: hit.Kind, Source: hit.Source, BlockHash: hit.BlockHash, BlockConflict: data.BlockConflict,
 	}
 	if out.IndexStatus == "" {

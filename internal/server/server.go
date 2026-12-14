@@ -47,7 +47,6 @@ const microMinotariPerXTM = 1_000_000
 
 // funcs is the html/template FuncMap shared by every parsed template.
 var funcs = template.FuncMap{
-	"indexStatus":  indexStatus,
 	"sub":          func(a, b int) int { return a - b },
 	"humanize":     func(n int64) string { return humanizeInt(n) },
 	"humanizeUint": humanizeUint,
@@ -375,10 +374,10 @@ func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
 	}
 	historical := q.Has("before")
 	data := struct {
-		Blocks            blockPage
-		Historical        bool
-		NewerBefore       uint64
-		State             db.ChainState
+		Blocks      blockPage
+		Historical  bool
+		NewerBefore uint64
+		coverageView
 		RecentStats       recentBlocksStatsView
 		RecentStatsError  string
 		MempoolStats      *mempoolStatsView
@@ -395,7 +394,6 @@ func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		data.Blocks = paginate(blocks)
-		data.State = st
 		if historical {
 			data.Historical = true
 			// At or above the newest page, the latest-blocks link suffices.
@@ -439,6 +437,7 @@ func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
 	})
 	if err == nil || st.Quarantined {
 		setCoverage(w, st)
+		data.coverageView = responseCoverage(w, st)
 	}
 	if err != nil {
 		unavailable(w, r)
@@ -593,19 +592,19 @@ func (s *Server) handleBlockDetail(w http.ResponseWriter, r *http.Request) {
 
 	kernels, outputs := detail.Kernels, detail.Outputs
 	data := struct {
-		State      db.ChainState
+		coverageView
 		CanCheckTx bool
 		Block      blockView
 		PrevHeight *uint64
 		Kernels    []kernelView
 		Outputs    []outputView
 	}{
-		State:      requestState(r),
-		CanCheckTx: s.Search != nil && s.Search.Node != nil,
-		Block:      blockView{block},
-		PrevHeight: prevHeight,
-		Kernels:    toKernelViews(kernels),
-		Outputs:    toOutputViews(outputs),
+		coverageView: responseCoverage(w, requestState(r)),
+		CanCheckTx:   s.Search != nil && s.Search.Node != nil,
+		Block:        blockView{block},
+		PrevHeight:   prevHeight,
+		Kernels:      toKernelViews(kernels),
+		Outputs:      toOutputViews(outputs),
 	}
 	if err := s.detailTmpl.Execute(w, data); err != nil {
 		log.Printf("server: render block detail: %v", err)
