@@ -430,6 +430,10 @@ func (ix *Indexer) readRange(ctx context.Context, peer *nodeclient.Candidate, pe
 			if err != nil {
 				return nil, err
 			}
+			row.Payments, err = projectPayments(peer.Network, spec != nil, v.Block)
+			if err != nil {
+				return nil, err
+			}
 			if err := checkParent(prev, row.Block, spec); err != nil {
 				return nil, err
 			}

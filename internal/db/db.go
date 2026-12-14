@@ -166,6 +166,8 @@ type Block struct {
 	KernelCount int32   `json:"kernel_count"`
 	OutputCount int32   `json:"output_count"`
 	PoolTag     *string `json:"pool_tag"` // nil == unattributed
+	// Filled atomically from IndexedBlock.Payments. NULL marks legacy history.
+	paymentInputs *int32
 
 	// RewardMicroMinotari is the verified header subsidy plus fees. Legacy
 	// unknown values remain zero and are counted separately in aggregations.
@@ -201,9 +203,9 @@ func upsertBlock(ctx context.Context, q executor, b Block) error {
 			pow_algo_raw, pow_data,
 			kernel_mmr_size, output_mmr_size, total_script_offset, validator_node_mr, validator_node_size,
 			pow_algo, difficulty, kernel_count, output_count, pool_tag, reward_micro_minotari,
-			adjusted_difficulty, achieved_difficulty
+			adjusted_difficulty, achieved_difficulty, payment_input_count
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
 		ON CONFLICT (height) DO UPDATE SET
 			hash = EXCLUDED.hash,
 			version = EXCLUDED.version,
@@ -226,6 +228,7 @@ func upsertBlock(ctx context.Context, q executor, b Block) error {
 			difficulty = CASE WHEN blocks.hash = EXCLUDED.hash THEN COALESCE(NULLIF(EXCLUDED.difficulty,0),blocks.difficulty) ELSE EXCLUDED.difficulty END,
 			kernel_count = EXCLUDED.kernel_count,
 			output_count = EXCLUDED.output_count,
+			payment_input_count = EXCLUDED.payment_input_count,
 			pool_tag = EXCLUDED.pool_tag,
 			reward_micro_minotari = CASE WHEN blocks.hash = EXCLUDED.hash THEN COALESCE(NULLIF(EXCLUDED.reward_micro_minotari,0),blocks.reward_micro_minotari) ELSE EXCLUDED.reward_micro_minotari END,
 			adjusted_difficulty = CASE WHEN blocks.hash = EXCLUDED.hash THEN COALESCE(EXCLUDED.adjusted_difficulty,blocks.adjusted_difficulty) ELSE EXCLUDED.adjusted_difficulty END,
@@ -236,7 +239,7 @@ func upsertBlock(ctx context.Context, q executor, b Block) error {
 		b.PowAlgoRaw, nonNilBytes(b.PowData),
 		b.KernelMmrSize, b.OutputMmrSize, nonNilBytes(b.TotalScriptOffset), nonNilBytes(b.ValidatorNodeMr), b.ValidatorNodeSize,
 		b.PowAlgo, b.Difficulty, b.KernelCount, b.OutputCount, b.PoolTag, b.RewardMicroMinotari,
-		b.AdjustedDifficulty, b.AchievedDifficulty,
+		b.AdjustedDifficulty, b.AchievedDifficulty, b.paymentInputs,
 	)
 	if err != nil {
 		return fmt.Errorf("db: upsert block %d: %w", b.Height, err)
@@ -253,7 +256,7 @@ const blockColumns = `
 	pow_algo_raw, pow_data,
 	kernel_mmr_size, output_mmr_size, total_script_offset, validator_node_mr, validator_node_size,
 	pow_algo, difficulty, kernel_count, output_count, pool_tag, reward_micro_minotari,
-	adjusted_difficulty, achieved_difficulty
+	adjusted_difficulty, achieved_difficulty, payment_input_count
 `
 
 // scanBlockRow scans a row shaped like blockColumns into a Block.
@@ -264,7 +267,7 @@ func scanBlockRow(row pgx.Row, b *Block) error {
 		&b.PowAlgoRaw, &b.PowData,
 		&b.KernelMmrSize, &b.OutputMmrSize, &b.TotalScriptOffset, &b.ValidatorNodeMr, &b.ValidatorNodeSize,
 		&b.PowAlgo, &b.Difficulty, &b.KernelCount, &b.OutputCount, &b.PoolTag, &b.RewardMicroMinotari,
-		&b.AdjustedDifficulty, &b.AchievedDifficulty,
+		&b.AdjustedDifficulty, &b.AchievedDifficulty, &b.paymentInputs,
 	)
 }
 
@@ -504,11 +507,10 @@ const outputColumns = `
 	coinbase_extra, commitment
 `
 
-func scanOutputRow(row pgx.Row, o *Output) error {
-	return row.Scan(
-		&o.BlockHeight, &o.Index, &o.FeaturesVersion, &o.OutputType, &o.Maturity,
-		&o.CoinbaseExtra, &o.Commitment,
-	)
+func scanOutputRow(row pgx.Row, o *Output, extra ...any) error {
+	fields := []any{&o.BlockHeight, &o.Index, &o.FeaturesVersion, &o.OutputType, &o.Maturity,
+		&o.CoinbaseExtra, &o.Commitment}
+	return row.Scan(append(fields, extra...)...)
 }
 
 // GetOutputsForBlock returns every output row for blockHeight, ordered by output_index

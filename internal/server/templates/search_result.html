@@ -10,7 +10,11 @@
 </form>
 
 {{if .Searched}}
-    {{if not .Observed.IsZero}}{{template "coverage" .Index}}{{end}}
+    {{if not .Observed.IsZero}}
+    {{template "coverage" .Index}}
+    {{if .PaymentStart}}<p class="empty-note">Payment references are indexed from height {{.PaymentStart}} through {{.Index.Height}}.</p>
+    {{else if .Index.Initialized}}<p class="empty-note">Payment reference coverage is incomplete. Pruned nodes can miss older payments.</p>{{end}}
+    {{end}}
     {{if .Unavailable}}
     <p class="search-status search-unavailable">Search is not available: no base-node GRPC hosts are configured.</p>
     {{else if .Error}}
@@ -34,7 +38,7 @@
             {{if .Result.PaymentReference}}
             {{if .Result.PaymentReference.GetMinedTimestamp}}<tr><th>Mined timestamp (Unix seconds)</th><td>{{.Result.PaymentReference.GetMinedTimestamp}}</td></tr>{{end}}
             {{if .Result.PaymentReference.GetIsSpent}}<tr><th>Spent at height</th><td>{{if .SpendLink}}<a href="/blocks/{{.Result.PaymentReference.GetSpentHeight}}">{{.Result.PaymentReference.GetSpentHeight}}</a>{{else if .SpendConflict}}{{.Result.PaymentReference.GetSpentHeight}} (the spending block differs from the index){{else}}{{.Result.PaymentReference.GetSpentHeight}} (live only){{end}}</td></tr>{{end}}
-            <tr><th>Is Spent</th><td>{{.Result.PaymentReference.GetIsSpent}}</td></tr>
+            <tr><th>Spend status</th><td>{{if eq .Result.SpendStatus "spent"}}Spent{{else if eq .Result.SpendStatus "burned"}}Burned{{else if eq .Result.SpendStatus "unspent"}}Unspent according to the live node{{else}}No spend observed in the index. Live status unknown.{{end}}</td></tr>
             {{end}}
         </table>
     </div>

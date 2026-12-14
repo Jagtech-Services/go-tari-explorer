@@ -63,7 +63,11 @@ func (d *DB) CheckBlockSpan(ctx context.Context, s ChainState, lo, hi uint64) er
      AND (SELECT count(*)=b.kernel_count AND coalesce(bool_and(kernel_index>=0 AND kernel_index<b.kernel_count),true)
           FROM kernels WHERE block_height=b.height)
      AND (SELECT count(*)=b.output_count AND coalesce(bool_and(output_index>=0 AND output_index<b.output_count),true)
-          FROM outputs WHERE block_height=b.height))
+          AND count(payment_reference)=CASE WHEN b.payment_input_count IS NULL THEN 0 ELSE b.output_count END
+          FROM outputs WHERE block_height=b.height)
+     AND (SELECT count(*)=coalesce(b.payment_input_count,0)
+          AND coalesce(bool_and(input_index>=0 AND input_index<b.payment_input_count),true)
+          FROM output_spends WHERE block_height=b.height))
  FROM blocks b WHERE b.height BETWEEN $1 AND $2`, lo, hi, s.Start, s.Height).Scan(&valid)
 	if err != nil {
 		return err

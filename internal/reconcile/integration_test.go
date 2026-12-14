@@ -20,6 +20,7 @@ import (
 	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/indexer"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/nodeclient"
+	"github.com/Jagtech-Services/go-tari-explorer/internal/txhash"
 	tg "github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -295,7 +296,7 @@ func esmeraldaPrefix(t *testing.T) *archive {
 			body.Kernels = append(body.Kernels, &tg.TransactionKernel{Hash: id, Excess: id, ExcessSig: sig})
 		}
 	}
-	kernels := new(mmrPeaks)
+	kernels := new(txhash.Peaks)
 	sealTestBody(t, 38, row.Block, kernels)
 	_, genesis, err := headerHashes(38, g)
 	if err != nil {

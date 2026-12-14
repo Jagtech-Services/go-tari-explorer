@@ -48,6 +48,10 @@ func (f *fakeDB) FindKernelByExcessSig(ctx context.Context, nonce, sig []byte) (
 	return db.Kernel{}, pgx.ErrNoRows
 }
 
+func (f *fakeDB) FindPaymentByReference(context.Context, []byte) (db.IndexedPayment, error) {
+	return db.IndexedPayment{}, pgx.ErrNoRows
+}
+
 func (f *fakeDB) FindOutputByCommitment(ctx context.Context, commitment []byte) (db.Output, error) {
 	if o, ok := f.outputsByComm[hex.EncodeToString(commitment)]; ok {
 		return o, nil
@@ -423,6 +427,10 @@ func TestCheckTransactionState_NoNodeConfigured(t *testing.T) {
 // TestSearch_DBErrorPropagates proves a genuine (non-ErrNoRows) DB error is surfaced
 // as an error, not silently swallowed into a not-found result.
 type erroringDB struct{}
+
+func (erroringDB) FindPaymentByReference(context.Context, []byte) (db.IndexedPayment, error) {
+	return db.IndexedPayment{}, errors.New("unavailable")
+}
 
 func (erroringDB) FindKernelByExcessSigSignature(ctx context.Context, sig []byte) (db.Kernel, error) {
 	return db.Kernel{}, errors.New("boom")

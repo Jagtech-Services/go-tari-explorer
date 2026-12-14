@@ -12,12 +12,13 @@ var requiredColumns = map[string]map[string]string{
 	"blocks": {
 		"bigint":        "height timestamp version pow_algo_raw kernel_mmr_size output_mmr_size validator_node_size",
 		"text":          "hash prev_hash pow_algo pool_tag",
-		"integer":       "kernel_count output_count",
+		"integer":       "kernel_count output_count payment_input_count",
 		"numeric(20,0)": "difficulty nonce adjusted_difficulty achieved_difficulty reward_micro_minotari",
 		"bytea":         "output_mr block_output_mr kernel_mr input_mr total_kernel_offset total_script_offset validator_node_mr pow_data",
 	},
 	"kernels":                       {"bigint": "block_height features fee lock_height", "integer": "kernel_index", "bytea": "excess excess_sig_nonce excess_sig_signature hash"},
-	"outputs":                       {"bigint": "block_height", "integer": "output_index features_version output_type", "numeric(20,0)": "maturity", "bytea": "coinbase_extra commitment"},
+	"outputs":                       {"bigint": "block_height", "integer": "output_index features_version output_type", "numeric(20,0)": "maturity minimum_value_promise", "bytea": "coinbase_extra commitment output_hash payment_reference"},
+	"output_spends":                 {"bigint": "block_height", "integer": "input_index", "bytea": "output_hash"},
 	"block_kernels":                 {"bigint": "block_height total_fee", "integer": "kernel_count"},
 	"chain_state":                   {"boolean": "singleton", "bigint": "revision start_height tip_height pending_height", "text": "genesis_hash tip_hash accumulated_work quarantine_reason pending_hash pending_work", "timestamp with time zone": "verified_at"},
 	"difficulty_snapshots":          {"bigint": "id height", "text": "algo", "numeric(20,0)": "difficulty adjusted_difficulty", "timestamp with time zone": "recorded_at"},
@@ -86,11 +87,15 @@ const publicationSchemaSQL = `
     ('chain_state', '{singleton}', 'tip_height'),
     ('kernels', '{block_height,kernel_index}', 'block_height'),
     ('outputs', '{block_height,output_index}', 'block_height'),
+    ('output_spends','{block_height,input_index}','block_height'),
     ('block_kernels', '{block_height}', 'block_height')
  ), needed(rel, k1, k2, kind) AS (VALUES
     ('kernels'::regclass,'excess_sig_signature'::name,NULL::name,'seek'),
     ('kernels','excess_sig_nonce','excess_sig_signature','seek'),
     ('outputs','commitment',NULL,'seek'),
+    ('outputs','payment_reference',NULL,'seek'),
+    ('output_spends','output_hash','block_height','by_hash'),
+    ('blocks','height',NULL,'gap'),
     ('blocks','pow_algo','height','latest'),
     ('mempool_snapshots','snapshot_time',NULL,'seek'),
     ('template_difficulty_snapshots','parent_hash','height','seek'),
@@ -104,6 +109,7 @@ const publicationSchemaSQL = `
  ), usable AS MATERIALIZED (
     SELECT i.indrelid AS rel, a.attname AS k1, b.attname AS k2,
            i.indisunique AND i.indnkeyatts=2 AS pair_unique, i.indimmediate,
+           pg_get_expr(i.indpred,i.indrelid) AS predicate,
            (i.indoption[0]=0 AND i.indoption[1]=3 OR
             i.indoption[0]=3 AND i.indoption[1]=0) AS mixed_order
     FROM (SELECT DISTINCT rel FROM needed) r
@@ -114,7 +120,12 @@ const publicationSchemaSQL = `
     LEFT JOIN pg_attribute b ON b.attrelid=r.rel AND i.indnkeyatts>=2
       AND b.attnum=i.indkey[1] AND b.attcollation=i.indcollation[1]
     WHERE c.relam=(SELECT oid FROM pg_am WHERE amname='btree')
-      AND i.indisvalid AND i.indisready AND i.indislive AND i.indpred IS NULL
+      AND i.indisvalid AND i.indisready AND i.indislive
+      AND (i.indpred IS NULL
+           OR (i.indrelid='outputs'::regclass AND a.attname='payment_reference'
+               AND pg_get_expr(i.indpred,i.indrelid)='(payment_reference IS NOT NULL)')
+           OR (i.indrelid='blocks'::regclass AND a.attname='height'
+               AND pg_get_expr(i.indpred,i.indrelid)='(payment_input_count IS NULL)'))
       AND i.indclass[0] IN (SELECT oid FROM pg_opclass WHERE opcdefault)
       AND (i.indnkeyatts<2 OR i.indclass[1] IN (SELECT oid FROM pg_opclass WHERE opcdefault))
  )
@@ -159,7 +170,7 @@ const publicationSchemaSQL = `
      ),false)
    ELSE EXISTS (
      SELECT FROM usable u WHERE u.rel=n.rel AND (
-       (u.k1=n.k1 AND (n.k2 IS NULL OR u.k2=n.k2) AND (n.kind='seek' OR u.mixed_order))
+       (u.k1=n.k1 AND (n.k2 IS NULL OR u.k2=n.k2) AND (n.kind IN ('seek','by_hash') OR (n.kind='latest' AND u.mixed_order) OR (n.kind='gap' AND u.predicate='(payment_input_count IS NULL)')))
        OR (n.kind='seek' AND u.k1=n.k2 AND u.k2=n.k1)
      )
    ) END

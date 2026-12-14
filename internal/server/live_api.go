@@ -43,6 +43,7 @@ func lookupParam(r *http.Request, key string) (string, bool) {
 type searchView struct {
 	Index                              db.ChainState
 	IndexUnavailable                   bool
+	PaymentStart                       *uint64
 	TxStateURL                         string
 	Query                              string
 	Searched, Unavailable, IndexedOnly bool
@@ -113,6 +114,13 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) (searchView, int
 func (s *Server) resolveSearch(ctx context.Context, data *searchView) error {
 	indexed := txsearch.New(s.Search.DB, nil)
 	read := func(ctx context.Context, st db.ChainState) error {
+		if s.DB != nil {
+			start, err := s.DB.PaymentStart(ctx, st)
+			if err != nil {
+				return err
+			}
+			data.PaymentStart = start
+		}
 		hit, err := indexed.Search(ctx, data.Query)
 		if err != nil {
 			return err
@@ -120,6 +128,12 @@ func (s *Server) resolveSearch(ctx context.Context, data *searchView) error {
 		if hit.Found && s.DB != nil {
 			if err := s.DB.CheckBlockSpan(ctx, st, hit.BlockHeight, hit.BlockHeight); err != nil {
 				return err
+			}
+			if ref := hit.PaymentReference; ref.GetIsSpent() {
+				if err := s.DB.CheckBlockSpan(ctx, st, ref.SpentHeight, ref.SpentHeight); err != nil {
+					return err
+				}
+				data.SpendLink = true
 			}
 		}
 		data.Result = hit
@@ -232,6 +246,7 @@ type apiSearchResult struct {
 	ObservedAt       time.Time            `json:"observed_at"`
 	IndexStatus      string               `json:"index_status"`
 	IndexVerifiedAt  *time.Time           `json:"index_verified_at,omitempty"`
+	PaymentStart     *uint64              `json:"payment_index_start,string,omitempty"`
 	Kind             txsearch.Kind        `json:"kind,omitempty"`
 	Source           txsearch.Source      `json:"source,omitempty"`
 	BlockHeight      *uint64              `json:"block_height,omitempty"`
@@ -252,7 +267,8 @@ type apiPaymentReference struct {
 	MinValuePromiseExact *uint64 `json:"min_value_promise_exact,string,omitempty"`
 	MinedTimestamp       uint64  `json:"mined_timestamp,omitempty"`
 	MinedTimestampExact  uint64  `json:"mined_timestamp_exact,string,omitempty"`
-	IsSpent              bool    `json:"is_spent"`
+	IsSpent              *bool   `json:"is_spent,omitempty"`
+	SpendStatus          string  `json:"spend_status"`
 	SpentHeight          *uint64 `json:"spent_height,omitempty"`
 	SpentHeightExact     *uint64 `json:"spent_height_exact,string,omitempty"`
 	SpentBlockHash       string  `json:"spent_block_hash,omitempty"`
@@ -271,7 +287,7 @@ func (s *Server) handleAPISearch(w http.ResponseWriter, r *http.Request) {
 	hit, st := data.Result, data.Index
 	out := apiSearchResult{
 		Query: data.Query, Found: hit.Found, IndexedOnly: data.IndexedOnly, Partial: hit.Partial,
-		ObservedAt: data.Observed, IndexStatus: w.Header().Get("X-Index-Status"), IndexVerifiedAt: st.VerifiedAt,
+		ObservedAt: data.Observed, IndexStatus: w.Header().Get("X-Index-Status"), IndexVerifiedAt: st.VerifiedAt, PaymentStart: data.PaymentStart,
 		Kind: hit.Kind, Source: hit.Source, BlockHash: hit.BlockHash, BlockConflict: data.BlockConflict,
 	}
 	if out.IndexStatus == "" {
@@ -294,13 +310,16 @@ func (s *Server) handleAPISearch(w http.ResponseWriter, r *http.Request) {
 		out.Output = &apiOutput{Output: *o, MaturityExact: o.Maturity, InstanceSuffix: coinbaseSuffix(*o)}
 	}
 	if ref := hit.PaymentReference; ref != nil {
-		p := &apiPaymentReference{IsSpent: ref.GetIsSpent(), OutputHash: fmt.Sprintf("%x", ref.GetOutputHash())}
+		p := &apiPaymentReference{SpendStatus: hit.SpendStatus, OutputHash: fmt.Sprintf("%x", ref.GetOutputHash())}
+		if hit.Source == txsearch.SourceLive || ref.IsSpent {
+			p.IsSpent = &ref.IsSpent
+		}
 		p.Commitment = fmt.Sprintf("%x", ref.GetCommitment())
 		p.MinedTimestamp = ref.GetMinedTimestamp()
 		p.MinedTimestampExact = p.MinedTimestamp
 		p.MinValuePromise = &ref.MinValuePromise
 		p.MinValuePromiseExact = p.MinValuePromise
-		if p.IsSpent {
+		if ref.IsSpent {
 			p.SpentTimestamp = ref.GetSpentTimestamp()
 			p.SpentTimestampExact = p.SpentTimestamp
 			p.SpentBlockHash = fmt.Sprintf("%x", ref.GetSpentBlockHash())

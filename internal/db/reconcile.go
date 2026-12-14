@@ -38,7 +38,7 @@ func (s ChainState) SameCheckpoint(other ChainState) bool {
 	return s == other && (a == b || a != nil && b != nil && a.Equal(*b))
 }
 
-// ReconciliationBatch reads all three ordered relations for an interval.
+// ReconciliationBatch reads the ordered block and child rows for an interval.
 // Missing heights stay missing so the manifest can identify exact gaps. Each
 // batch owns a short transaction and releases it before network or output I/O.
 func (d *DB) ReconciliationBatch(ctx context.Context, expected ChainState, first, last uint64) (map[uint64]*IndexedBlock, error) {
@@ -76,6 +76,9 @@ func (d *DB) ReconciliationBatch(ctx context.Context, expected ChainState, first
 			if blocks[block.Block.Height] != nil {
 				return fmt.Errorf("db: duplicate height %d", block.Block.Height)
 			}
+			if block.Block.paymentInputs != nil {
+				block.Payments = &PaymentIndex{}
+			}
 			blocks[block.Block.Height] = block
 			return nil
 		}); err != nil {
@@ -95,9 +98,11 @@ func (d *DB) ReconciliationBatch(ctx context.Context, expected ChainState, first
 		}); err != nil {
 			return err
 		}
-		return read("SELECT "+outputColumns+" FROM outputs WHERE block_height BETWEEN $1 AND $2 ORDER BY block_height,output_index", func(row pgx.Row) error {
+		if err := read("SELECT "+outputColumns+",output_hash,payment_reference,minimum_value_promise FROM outputs WHERE block_height BETWEEN $1 AND $2 ORDER BY block_height,output_index", func(row pgx.Row) error {
 			var o Output
-			if err := scanOutputRow(row, &o); err != nil {
+			var receipt Receipt
+			var minimum *uint64
+			if err := scanOutputRow(row, &o, &receipt.OutputHash, &receipt.Reference, &minimum); err != nil {
 				return err
 			}
 			b := blocks[o.BlockHeight]
@@ -105,8 +110,41 @@ func (d *DB) ReconciliationBatch(ctx context.Context, expected ChainState, first
 				return fmt.Errorf("db: orphan output at %d", o.BlockHeight)
 			}
 			b.Outputs = append(b.Outputs, o)
+			if b.Payments != nil {
+				if minimum == nil {
+					return fmt.Errorf("db: missing payment details at %d", o.BlockHeight)
+				}
+				receipt.Minimum = *minimum
+				b.Payments.Created = append(b.Payments.Created, receipt)
+			} else if minimum != nil || receipt.Reference != nil || receipt.OutputHash != nil {
+				return fmt.Errorf("db: unexpected payment details at %d", o.BlockHeight)
+			}
 			return nil
-		})
+		}); err != nil {
+			return err
+		}
+		if err := read("SELECT block_height,input_index,output_hash FROM output_spends WHERE block_height BETWEEN $1 AND $2 ORDER BY block_height,input_index", func(row pgx.Row) error {
+			var height uint64
+			var index int32
+			var hash []byte
+			if err := row.Scan(&height, &index, &hash); err != nil {
+				return err
+			}
+			b := blocks[height]
+			if b == nil || b.Payments == nil || len(b.Payments.Spent) != int(index) || len(hash) != 32 {
+				return fmt.Errorf("db: unexpected spend at %d.%d", height, index)
+			}
+			b.Payments.Spent = append(b.Payments.Spent, hash)
+			return nil
+		}); err != nil {
+			return err
+		}
+		for h, b := range blocks {
+			if b.Payments != nil && len(b.Payments.Spent) != int(*b.Block.paymentInputs) {
+				return fmt.Errorf("db: incomplete spends at %d", h)
+			}
+		}
+		return nil
 	})
 	return blocks, err
 }

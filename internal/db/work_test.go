@@ -53,7 +53,7 @@ func TestPendingCheckpointMigration(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			d := isolatedSchema(t, base)
 			installBefore(t, d, "0013")
-			if err := upsertBlock(ctx, d.Pool, Block{Height: 7, Hash: "a", PowAlgo: "RXM"}); err != nil {
+			if _, err := d.Pool.Exec(ctx, `INSERT INTO blocks(height,hash,prev_hash,"timestamp",pow_algo) VALUES (7,'a','',0,'RXM')`); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := d.Pool.Exec(ctx, `INSERT INTO chain_state (genesis_hash,start_height,tip_height,tip_hash,revision,accumulated_work,verified_at)
