@@ -78,6 +78,18 @@ func TestUpsertTemplateDifficultySnapshot_InsertsOncePerAlgoHeight(t *testing.T)
 		t.Fatal("expected re-upserting the same (algo, height) to report inserted=false")
 	}
 
+	// An earlier request that finishes late must not undo the correction.
+	inserted, err = d.UpsertTemplateDifficultySnapshot(ctx, TemplateDifficultySnapshot{
+		Algo:             "RXM",
+		Height:           1000,
+		TargetDifficulty: 777,
+		Reward:           42,
+		RecordedAt:       recordedAt.Add(500 * time.Millisecond),
+	})
+	if err != nil || inserted {
+		t.Fatalf("late upsert: inserted=%t, err=%v", inserted, err)
+	}
+
 	got, err := d.LatestTemplateDifficultySnapshots(ctx)
 	if err != nil {
 		t.Fatalf("LatestTemplateDifficultySnapshots: %v", err)
@@ -85,8 +97,8 @@ func TestUpsertTemplateDifficultySnapshot_InsertsOncePerAlgoHeight(t *testing.T)
 	if len(got) != 1 {
 		t.Fatalf("expected exactly 1 snapshot row after a duplicate upsert, got %d: %+v", len(got), got)
 	}
-	if got[0].TargetDifficulty != 99999 || got[0].Reward != 1 {
-		t.Errorf("expected corrected target and reward, got %+v", got[0])
+	if got[0].TargetDifficulty != 99999 || got[0].Reward != 1 || !got[0].RecordedAt.Equal(recordedAt.Add(time.Second)) {
+		t.Errorf("expected corrected target, reward and timestamp, got %+v", got[0])
 	}
 }
 
