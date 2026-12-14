@@ -71,9 +71,17 @@ type testPeer struct {
 	network                 uint32
 	fault                   string
 	calls                   atomic.Int32
+	genesis                 []byte
+	customize               func(*tg.Block)
+	onHeaders               func(first, count uint64)
+	headerError             func(first, count uint64) error
+	onBlocks                func(context.Context, uint64) error
 }
 
 func (p *testPeer) hash(h uint64) []byte {
+	if h == 0 && p.genesis != nil {
+		return bytes.Clone(p.genesis)
+	}
 	b := make([]byte, 32)
 	binary.BigEndian.PutUint64(b[24:], h)
 	b[0] = 0xaa
@@ -100,6 +108,9 @@ func (p *testPeer) block(h uint64) *tg.Block {
 	b := &tg.Block{
 		Header: &tg.BlockHeader{Height: h, Timestamp: 1700000000 + h, Hash: p.hash(h), PrevHash: prev, Pow: &tg.ProofOfWork{PowAlgo: algo}},
 		Body:   &tg.AggregateBody{},
+	}
+	if p.customize != nil {
+		defer p.customize(b)
 	}
 	if h == 0 {
 		return b
@@ -132,6 +143,11 @@ func (p *testPeer) GetTipInfo(ctx context.Context, _ *tg.Empty) (*tg.TipInfoResp
 }
 func (p *testPeer) GetBlocks(req *tg.GetBlocksRequest, s tg.BaseNode_GetBlocksServer) error {
 	p.calls.Add(1)
+	if p.onBlocks != nil {
+		if err := p.onBlocks(s.Context(), req.Heights[0]); err != nil {
+			return err
+		}
+	}
 	heights := slices.Clone(req.Heights)
 	slices.Reverse(heights) // the upstream protocol explicitly allows this
 	for _, h := range heights {
@@ -154,6 +170,14 @@ func (p *testPeer) GetBlocks(req *tg.GetBlocksRequest, s tg.BaseNode_GetBlocksSe
 	return nil
 }
 func (p *testPeer) ListHeaders(req *tg.ListHeadersRequest, s tg.BaseNode_ListHeadersServer) error {
+	if p.onHeaders != nil {
+		p.onHeaders(req.FromHeight, req.NumHeaders)
+	}
+	if p.headerError != nil {
+		if err := p.headerError(req.FromHeight, req.NumHeaders); err != nil {
+			return err
+		}
+	}
 	if req.Sorting != tg.Sorting_SORTING_ASC {
 		return status.Error(codes.InvalidArgument, "expected ASC")
 	}
@@ -439,6 +463,9 @@ func TestFailoverAndNetworkIdentity(t *testing.T) {
 	ix := makeIndexer(t, d, primary, secondary, other)
 	n := uint32(38)
 	ix.Node.ExpectedNetwork = &n
+	// These peers deliberately use a synthetic genesis on Esmeralda's
+	// network byte. Explicitly pin it as we would for a private fork.
+	ix.GenesisHash = hex.EncodeToString(primary.hash(0))
 	synchronize(t, ix)
 	if other.calls.Load() != 0 || primary.calls.Load() != 1 || secondary.calls.Load() != 1 {
 		t.Fatal("used wrong network or failed to recover")

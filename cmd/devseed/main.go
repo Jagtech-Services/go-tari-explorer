@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
 )
@@ -44,9 +45,6 @@ func main() {
 		KernelCount:       2,
 		OutputCount:       2,
 	}
-	if err := d.UpsertBlock(ctx, block); err != nil {
-		log.Fatalf("upsert block: %v", err)
-	}
 
 	nonce := repeated(32, 0x11)
 	sig := repeated(32, 0x22)
@@ -54,17 +52,26 @@ func main() {
 		{Index: 0, Features: 1, Fee: 5_000_000, ExcessSigNonce: nonce, ExcessSigSignature: sig, Excess: []byte{0xAA}},
 		{Index: 1, Features: 0, Fee: 1_000, ExcessSigNonce: repeated(32, 0x33), ExcessSigSignature: repeated(32, 0x44)},
 	}
-	if err := d.ReplaceKernelsForBlock(ctx, height, kernels); err != nil {
-		log.Fatalf("replace kernels: %v", err)
-	}
 
 	commitment := repeated(32, 0x55)
 	outputs := []db.Output{
 		{Index: 0, OutputType: 1, Maturity: 60, CoinbaseExtra: []byte("WUFJagtechE0"), Commitment: commitment},
 		{Index: 1, OutputType: 0, Commitment: repeated(32, 0x66)},
 	}
-	if err := d.ReplaceOutputsForBlock(ctx, height, outputs); err != nil {
-		log.Fatalf("replace outputs: %v", err)
+	// Keep the synthetic checkpoint in "syncing". The fixture has never
+	// been verified against a base node and must never signal readiness.
+	s, err := d.ChainState(ctx)
+	if err != nil {
+		log.Fatalf("read checkpoint: %v", err)
+	}
+	const fixture = "devseed"
+	if s.Quarantined || s.Initialized && (s.GenesisHash != fixture || s.Start != height || s.Height != height || s.Hash != block.Hash) {
+		log.Fatal("expected an empty database or a devseed fixture")
+	}
+	rows := []db.IndexedBlock{{Block: block, Kernels: kernels, Outputs: outputs}}
+	head := db.WorkAnchor{Height: height + 1, Hash: strings.Repeat("fe", 32), Work: "01"}
+	if err := d.PublishPending(ctx, s, rows, nil, fixture, head); err != nil {
+		log.Fatalf("publish fixture: %v", err)
 	}
 
 	fmt.Println("seeded block height:", height)

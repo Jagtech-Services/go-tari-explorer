@@ -181,7 +181,16 @@ func (c *Client) GetVerifiedRange(ctx context.Context, from, to uint64) ([]Verif
 	if err != nil {
 		return nil, err
 	}
-	return withFailover(c, ctx, func(ctx context.Context, client tg.BaseNodeClient) ([]VerifiedBlock, error) {
+	perHost, total := attemptTimeout, totalTimeout
+	if c.borrowed && c.ArchiveTimeout != 0 {
+		if c.ArchiveTimeout < 0 || c.ArchiveTimeout > MaxArchiveTimeout {
+			return nil, errors.New("nodeclient: invalid archive timeout")
+		}
+		// A checked candidate always has exactly one pinned connection. Never
+		// extend the caller's deadline or a live failover budget.
+		perHost, total = c.ArchiveTimeout, c.ArchiveTimeout
+	}
+	return withBudgets(c, ctx, perHost, total, func(ctx context.Context, client tg.BaseNodeClient) ([]VerifiedBlock, error) {
 		batch, err := blocks(ctx, client, heights)
 		if err != nil {
 			return nil, fmt.Errorf("get blocks: %w", err)
@@ -246,6 +255,7 @@ type Candidate struct {
 	Tip         *tg.TipInfoResponse
 	GenesisHash string
 	Network     uint32
+	Version     string
 	order       int
 }
 
@@ -255,7 +265,7 @@ func (p *Candidate) Work() *big.Int {
 }
 
 func (c *Client) probe(ctx context.Context, i int, conn *grpc.ClientConn, genesis string) (*Candidate, error) {
-	peer := &Client{hosts: []string{c.hosts[i]}, conns: []*grpc.ClientConn{conn}, borrowed: true}
+	peer := &Client{hosts: []string{c.hosts[i]}, conns: []*grpc.ClientConn{conn}, borrowed: true, ArchiveTimeout: c.ArchiveTimeout}
 	client := tg.NewBaseNodeClient(conn)
 	version, err := client.GetVersion(ctx, &tg.Empty{})
 	if err != nil {
@@ -293,7 +303,7 @@ func (c *Client) probe(ctx context.Context, i int, conn *grpc.ClientConn, genesi
 			return nil, errors.New("tip metadata disagrees with header")
 		}
 	}
-	p := &Candidate{Client: peer, Tip: tip, GenesisHash: gh, Network: version.Network, order: i}
+	p := &Candidate{Client: peer, Tip: tip, GenesisHash: gh, Network: version.Network, Version: version.Version, order: i}
 	if p.Work().Sign() == 0 && m.BestBlockHeight > 0 {
 		return nil, errors.New("missing accumulated work")
 	}

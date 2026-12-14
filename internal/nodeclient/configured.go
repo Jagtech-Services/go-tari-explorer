@@ -103,26 +103,29 @@ type liveCheck struct {
 	conn    *grpc.ClientConn
 	until   time.Time
 	pending chan struct{}
+	pruned  bool
 }
 
 // Verify each failover destination separately. Coalesce concurrent probes,
 // never cache failures, and keep slow calls outside the connection mutex.
-func (c *Client) checkLive(ctx context.Context, i int, conn *grpc.ClientConn) error {
+// Return the pruning status from the same probe that approved this connection.
+func (c *Client) checkLive(ctx context.Context, i int, conn *grpc.ClientConn) (bool, error) {
 	if c.live == nil {
-		return nil
+		return false, nil
 	}
 	entry := &c.live[i]
 	for {
 		c.mu.Lock()
 		if entry.conn == conn && time.Now().Before(entry.until) && conn.GetState() == connectivity.Ready {
+			pruned := entry.pruned
 			c.mu.Unlock()
-			return nil
+			return pruned, nil
 		}
 		if wait := entry.pending; wait != nil {
 			c.mu.Unlock()
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return false, ctx.Err()
 			case <-wait:
 				continue
 			}
@@ -130,18 +133,21 @@ func (c *Client) checkLive(ctx context.Context, i int, conn *grpc.ClientConn) er
 		entry.pending = make(chan struct{})
 		entry.conn = nil
 		c.mu.Unlock()
+		var peer *Candidate
 		genesis, err := c.liveGenesis(ctx)
 		if err == nil {
-			_, err = c.probe(ctx, i, conn, genesis)
+			peer, err = c.probe(ctx, i, conn, genesis)
 		}
+		pruned := err == nil && peer.Tip.Metadata.PrunedHeight > 0
 		c.mu.Lock()
 		if err == nil {
 			entry.conn = conn
 			entry.until = time.Now().Add(liveCheckTTL)
+			entry.pruned = pruned
 		}
 		close(entry.pending)
 		entry.pending = nil
 		c.mu.Unlock()
-		return err
+		return pruned, err
 	}
 }

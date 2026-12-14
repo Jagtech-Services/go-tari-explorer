@@ -41,15 +41,18 @@ type Client struct {
 	// both explicit opt-in and a verified LocalNet version response.
 	ExpectedNetwork       *uint32
 	AllowUnsyncedLocalNet bool
-	borrowed              bool
-	genesis               string
-	genesisSource         func(context.Context) (string, error)
-	live                  []liveCheck
-	mu                    sync.Mutex
-	hosts                 []string
-	conns                 []*grpc.ClientConn // lazily dialed, index-aligned with hosts
-	current               int                // index into hosts/conns to try first on the next call
-	opts                  []grpc.DialOption  // extra dial options applied to every dial, appended after the default transport credentials
+	// ArchiveTimeout applies only to a pinned candidate's GetVerifiedRange.
+	// Zero preserves the ordinary deadline. Probes and live RPCs ignore it.
+	ArchiveTimeout time.Duration
+	borrowed       bool
+	genesis        string
+	genesisSource  func(context.Context) (string, error)
+	live           []liveCheck
+	mu             sync.Mutex
+	hosts          []string
+	conns          []*grpc.ClientConn // lazily dialed, index-aligned with hosts
+	current        int                // index into hosts/conns to try first on the next call
+	opts           []grpc.DialOption  // extra dial options applied to every dial, appended after the default transport credentials
 }
 
 // New constructs a Client for the given list of "host:port" base-node GRPC targets.
@@ -130,12 +133,29 @@ func (c *Client) startIndex() int {
 // On success, the cursor is left pointing at the host that worked so subsequent calls
 // prefer it first. On total failure, the returned error wraps every per-host error seen.
 func withFailover[T any](c *Client, ctx context.Context, fn func(ctx context.Context, client tari_generated.BaseNodeClient) (T, error)) (T, error) {
+	return withBudgets(c, ctx, attemptTimeout, totalTimeout, fn)
+}
+
+func withBudgets[T any](c *Client, ctx context.Context, perHost, total time.Duration, fn func(context.Context, tari_generated.BaseNodeClient) (T, error)) (T, error) {
+	return withPeerPolicy(c, ctx, perHost, total, fn, nil)
+}
+
+// A pruned node can still return a positive match, but may have discarded
+// history (including spent payment references). On a clean empty stream try
+// remaining hosts within the same deadline. A miss on an unpruned node, or
+// clean misses on every pruned node, is scoped to the peers consulted.
+func withHistoricalSearch[T any](c *Client, ctx context.Context, fn func(context.Context, tari_generated.BaseNodeClient) ([]T, error)) ([]T, error) {
+	return withPeerPolicy(c, ctx, attemptTimeout, totalTimeout, fn, func(rows []T) bool { return len(rows) == 0 })
+}
+
+func withPeerPolicy[T any](c *Client, ctx context.Context, perHost, total time.Duration, fn func(context.Context, tari_generated.BaseNodeClient) (T, error), empty func(T) bool) (T, error) {
 	var zero T
-	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
+	ctx, cancel := context.WithTimeout(ctx, total)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
 	start := c.startIndex()
 	var errs []error
+	var prunedMiss bool
 	for attempt := 0; attempt < len(c.hosts); attempt++ {
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
@@ -149,10 +169,10 @@ func withFailover[T any](c *Client, ctx context.Context, fn func(ctx context.Con
 			continue
 		}
 		// Reserve time for other hosts even when a caller provides a tighter budget.
-		budget := min(attemptTimeout, time.Until(deadline)/time.Duration(len(c.hosts)-attempt))
+		budget := min(perHost, time.Until(deadline)/time.Duration(len(c.hosts)-attempt))
 		attemptCtx, stop := context.WithTimeout(ctx, budget)
 		var result T
-		err = c.checkLive(attemptCtx, idx, conn)
+		pruned, err := c.checkLive(attemptCtx, idx, conn)
 		if err == nil {
 			result, err = fn(attemptCtx, tari_generated.NewBaseNodeClient(conn))
 		}
@@ -165,10 +185,21 @@ func withFailover[T any](c *Client, ctx context.Context, fn func(ctx context.Con
 			c.nextIndex(idx)
 			continue
 		}
+		if pruned && empty != nil && empty(result) {
+			prunedMiss = true
+			continue
+		}
 		c.mu.Lock()
 		c.current = idx
 		c.mu.Unlock()
 		return result, nil
+	}
+	if prunedMiss {
+		if len(errs) == 0 {
+			return zero, nil
+		}
+		// A pruned miss cannot hide a failure at another potential archive.
+		return zero, fmt.Errorf("nodeclient: incomplete historical search: %w", errors.Join(errs...))
 	}
 	return zero, fmt.Errorf("nodeclient: all %d host(s) failed: %w", len(c.hosts), errors.Join(errs...))
 }
@@ -176,6 +207,10 @@ func withFailover[T any](c *Client, ctx context.Context, fn func(ctx context.Con
 const (
 	attemptTimeout = 2 * time.Second
 	totalTimeout   = 5 * time.Second
+	// DefaultArchiveTimeout and MaxArchiveTimeout bound an entire verified
+	// body page including its corresponding headers and target measurements.
+	DefaultArchiveTimeout = attemptTimeout
+	MaxArchiveTimeout     = 30 * time.Second
 )
 
 // GetTipInfo wraps the GetTipInfo GRPC call with failover across configured hosts.
@@ -208,79 +243,74 @@ func (c *Client) GetNetworkDifficulty(ctx context.Context, fromHeight, toHeight 
 	})
 }
 
-// SearchKernels finds every historical block containing a kernel matching one of the
+// SearchKernels looks for historical blocks containing a kernel matching one of the
 // given excess signatures, with failover across configured hosts. This is a live
 // chain query (not backed by this repo's Postgres index) - used as the fallback path
 // when a search query isn't found in the locally indexed `kernels` table, e.g. for a
 // transaction that hasn't been (re)indexed yet.
 func (c *Client) SearchKernels(ctx context.Context, signatures []*tari_generated.Signature) ([]*tari_generated.HistoricalBlock, error) {
-	return withFailover(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.HistoricalBlock, error) {
+	return withHistoricalSearch(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.HistoricalBlock, error) {
 		stream, err := client.SearchKernels(ctx, &tari_generated.SearchKernelsRequest{Signatures: signatures})
 		if err != nil {
 			return nil, err
 		}
-		return drainHistoricalBlocks(stream)
+		return readSearchStream(stream.Recv, len(signatures))
 	})
 }
 
-// SearchUtxos finds every historical block containing an output matching one of the
+// SearchUtxos looks for historical blocks containing an output matching one of the
 // given commitments, with failover across configured hosts. Same live-chain-query
 // rationale as SearchKernels above.
 func (c *Client) SearchUtxos(ctx context.Context, commitments [][]byte) ([]*tari_generated.HistoricalBlock, error) {
-	return withFailover(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.HistoricalBlock, error) {
+	return withHistoricalSearch(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.HistoricalBlock, error) {
 		stream, err := client.SearchUtxos(ctx, &tari_generated.SearchUtxosRequest{Commitments: commitments})
 		if err != nil {
 			return nil, err
 		}
-		return drainHistoricalBlocks(stream)
+		return readSearchStream(stream.Recv, len(commitments))
 	})
 }
 
-// historicalBlockStream is the minimal interface both BaseNode_SearchKernelsClient and
-// BaseNode_SearchUtxosClient satisfy, letting drainHistoricalBlocks work for either
-// RPC's response stream without duplicating the drain loop.
-type historicalBlockStream interface {
-	Recv() (*tari_generated.HistoricalBlock, error)
-}
-
-// drainHistoricalBlocks reads every HistoricalBlock off a SearchKernels/SearchUtxos
-// response stream until io.EOF, matching GetBlockByHeight's existing drain pattern.
-func drainHistoricalBlocks(stream historicalBlockStream) ([]*tari_generated.HistoricalBlock, error) {
-	var out []*tari_generated.HistoricalBlock
+// For a single query two hits already prove ambiguity. Stop there even
+// when the peer keeps streaming. A single hit is usable only after clean EOF.
+// Bound batched requests by count and cumulative protobuf bytes as well.
+func readSearchStream[T proto.Message](recv func() (T, error), keys int) ([]T, error) {
+	var rows []T
+	remaining := 16 << 20
 	for {
-		block, err := stream.Recv()
+		row, err := recv()
+		if err == io.EOF {
+			return rows, nil
+		}
 		if err != nil {
-			if err == io.EOF {
-				return out, nil
-			}
 			return nil, err
 		}
-		out = append(out, block)
+		remaining -= proto.Size(row)
+		if remaining < 0 || len(rows) >= 1000 {
+			return nil, errors.New("nodeclient: search exceeds response limit")
+		}
+		rows = append(rows, row)
+		if keys == 1 && len(rows) == 2 {
+			return rows, nil
+		}
 	}
 }
 
-// SearchPaymentReferences finds every output matching one of the given 64-char-hex
+// SearchPaymentReferences looks for outputs matching one of the given 64-char-hex
 // payment references, with failover across configured hosts. This is Tari's own
 // dedicated payment-reference lookup RPC, distinct from the generic kernel/UTXO
 // search above - see tari_generated.PaymentReferenceResponse for the richer per-match
 // detail it returns (mined/spent height, timestamps, commitment).
 func (c *Client) SearchPaymentReferences(ctx context.Context, paymentReferenceHex []string) ([]*tari_generated.PaymentReferenceResponse, error) {
-	return withFailover(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.PaymentReferenceResponse, error) {
-		stream, err := client.SearchPaymentReferences(ctx, &tari_generated.SearchPaymentReferencesRequest{PaymentReferenceHex: paymentReferenceHex})
+	return withHistoricalSearch(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.PaymentReferenceResponse, error) {
+		stream, err := client.SearchPaymentReferences(ctx, &tari_generated.SearchPaymentReferencesRequest{
+			PaymentReferenceHex: paymentReferenceHex,
+			IncludeSpent:        true,
+		})
 		if err != nil {
 			return nil, err
 		}
-		var out []*tari_generated.PaymentReferenceResponse
-		for {
-			resp, err := stream.Recv()
-			if err != nil {
-				if err == io.EOF {
-					return out, nil
-				}
-				return nil, err
-			}
-			out = append(out, resp)
-		}
+		return readSearchStream(stream.Recv, len(paymentReferenceHex))
 	})
 }
 
@@ -319,8 +349,10 @@ func (c *Client) GetMempoolTransactions(ctx context.Context) ([]*tari_generated.
 				return nil, err
 			}
 			tx := resp.GetTransaction()
-			if tx == nil {
-				return nil, errors.New("nodeclient: missing pending transaction")
+			// A valid Tari pending transaction must have a body and at least
+			// one kernel. Reject the entire stream on a malformed item.
+			if len(tx.GetBody().GetKernels()) == 0 {
+				return nil, errors.New("nodeclient: missing pending transaction body or kernels")
 			}
 			remaining -= proto.Size(tx)
 			if len(out) >= maxPendingTransactions || remaining < 0 {

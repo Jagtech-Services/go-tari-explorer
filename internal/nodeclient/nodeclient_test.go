@@ -127,12 +127,16 @@ func startFakeServer(t *testing.T, fake *fakeBaseNodeServer) (*Client, func()) {
 	return client, cleanup
 }
 
+func pendingTx(offset []byte) *tari_generated.Transaction {
+	return &tari_generated.Transaction{Offset: offset, Body: &tari_generated.AggregateBody{Kernels: []*tari_generated.TransactionKernel{{}}}}
+}
+
 func TestGetMempoolTransactions_DrainsStream(t *testing.T) {
 	fake := &fakeBaseNodeServer{
 		transactions: []*tari_generated.Transaction{
-			{Offset: []byte{0x01}},
-			{Offset: []byte{0x02}},
-			{Offset: []byte{0x03}},
+			pendingTx([]byte{0x01}),
+			pendingTx([]byte{0x02}),
+			pendingTx([]byte{0x03}),
 		},
 	}
 	client, cleanup := startFakeServer(t, fake)
@@ -481,14 +485,16 @@ func TestFailoverHonorsCancellation(t *testing.T) {
 func TestPendingStreamRejectsMissingAndOversizedTransactions(t *testing.T) {
 	txs := make([]*tari_generated.Transaction, maxPendingTransactions+1)
 	for i := range txs {
-		txs[i] = &tari_generated.Transaction{Offset: []byte{1}}
+		txs[i] = pendingTx([]byte{1})
 	}
-	large := &tari_generated.Transaction{Offset: make([]byte, 2<<20)}
+	large := pendingTx(make([]byte, 2<<20))
 	for _, tc := range []struct {
 		name  string
 		items []*tari_generated.Transaction
 	}{
 		{"missing", []*tari_generated.Transaction{txs[0], nil}},
+		{"body absent", []*tari_generated.Transaction{txs[0], {}}},
+		{"no kernels", []*tari_generated.Transaction{txs[0], {Body: &tari_generated.AggregateBody{}}}},
 		{"count", txs},
 		{"size", []*tari_generated.Transaction{large, large, large, large, large, large, large, large}},
 	} {

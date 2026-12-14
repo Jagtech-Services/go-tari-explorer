@@ -10,9 +10,18 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// WorkAnchor identifies the peer head whose cumulative work was accepted.
+// Never compare the work of one header with the hash or height of another.
+type WorkAnchor struct {
+	Height uint64 `json:"height"`
+	Hash   string `json:"hash"`
+	Work   string `json:"accumulated_work"`
+}
+
 // ChainState is the only checkpoint. Height zero is meaningful when Initialized.
-// Work is hex-encoded cumulative work at a verified node tip. An incomplete
-// catch-up has no work reference and cannot establish readiness.
+// Work describes a verified local tip. During catch-up Pending records the
+// selected peer head instead. It protects fork choice but cannot serve traffic
+// as a verified tip.
 type ChainState struct {
 	Initialized bool       `json:"initialized"`
 	Start       uint64     `json:"start_height"`
@@ -20,10 +29,20 @@ type ChainState struct {
 	Hash        string     `json:"hash"`
 	GenesisHash string     `json:"genesis_hash"`
 	Work        string     `json:"accumulated_work,omitempty"`
+	Pending     WorkAnchor `json:"-"`
 	Revision    uint64     `json:"revision"`
 	Quarantined bool       `json:"quarantined"`
 	Reason      string     `json:"reason,omitempty"`
 	VerifiedAt  *time.Time `json:"verified_at,omitempty"`
+}
+
+// WorkAnchor returns the last accepted peer observation, including a
+// pending head above the published interval. Old partial checkpoints have none.
+func (s ChainState) WorkAnchor() WorkAnchor {
+	if s.Work != "" {
+		return WorkAnchor{Height: s.Height, Hash: s.Hash, Work: s.Work}
+	}
+	return s.Pending
 }
 
 type IndexedBlock struct {
@@ -41,13 +60,17 @@ func (d *DB) ChainState(ctx context.Context) (ChainState, error) {
 func readChain(ctx context.Context, q reader) (ChainState, error) {
 	var s ChainState
 	err := q.QueryRow(ctx, `SELECT tip_height IS NOT NULL, coalesce(start_height,0),coalesce(tip_height,0),
-  tip_hash, genesis_hash, accumulated_work, revision, quarantine_reason, verified_at
-  FROM chain_state WHERE singleton`).Scan(&s.Initialized, &s.Start, &s.Height, &s.Hash, &s.GenesisHash, &s.Work, &s.Revision, &s.Reason, &s.VerifiedAt)
+  tip_hash, genesis_hash, accumulated_work, revision, quarantine_reason, verified_at,
+  pending_height, pending_hash, pending_work
+  FROM chain_state WHERE singleton`).Scan(&s.Initialized, &s.Start, &s.Height, &s.Hash, &s.GenesisHash, &s.Work, &s.Revision, &s.Reason, &s.VerifiedAt, &s.Pending.Height, &s.Pending.Hash, &s.Pending.Work)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s, nil
 	}
+	if err != nil {
+		return ChainState{}, err
+	}
 	s.Quarantined = s.Reason != ""
-	return s, err
+	return s, s.validateWork()
 }
 
 // Lock even when no checkpoint exists. Never hold a lock while fetching RPC data.
@@ -59,7 +82,7 @@ func lockChain(ctx context.Context, tx pgx.Tx, expected ChainState) (ChainState,
 	if err != nil {
 		return s, err
 	}
-	if s.Revision != expected.Revision || s.Initialized != expected.Initialized || s.Hash != expected.Hash || s.GenesisHash != expected.GenesisHash {
+	if !s.SameCheckpoint(expected) {
 		return s, ErrStaleChain
 	}
 	return s, nil
@@ -79,9 +102,26 @@ func (d *DB) Quarantine(ctx context.Context, expected ChainState, reason string)
 	})
 }
 
-// Publish commits a validated range, any orphan removal and the checkpoint
-// together. Old readers see the old branch until the entire transaction commits.
+// Publish commits a verified local tip. For pages below a peer head use
+// PublishPending so the selected head survives interruption and restart.
 func (d *DB) Publish(ctx context.Context, expected ChainState, rows []IndexedBlock, truncateFrom *uint64, genesisHash, work string) error {
+	if work == "" {
+		return errors.New("db: missing tip work")
+	}
+	return d.publish(ctx, expected, rows, truncateFrom, genesisHash, work, WorkAnchor{})
+}
+
+// PublishPending records a connected page below the peer tip. Its work is a
+// lower bound for the next peer selection, never a verified_at timestamp.
+func (d *DB) PublishPending(ctx context.Context, expected ChainState, rows []IndexedBlock, truncateFrom *uint64, genesisHash string, head WorkAnchor) error {
+	if len(rows) == 0 || head.Work == "" || head.Hash == "" || head.Height <= rows[len(rows)-1].Block.Height || head.Height >= math.MaxInt64 {
+		return errors.New("db: invalid pending tip")
+	}
+	return d.publish(ctx, expected, rows, truncateFrom, genesisHash, "", head)
+}
+
+// The range, orphan removal and both forms of checkpoint commit together.
+func (d *DB) publish(ctx context.Context, expected ChainState, rows []IndexedBlock, truncateFrom *uint64, genesisHash, work string, pending WorkAnchor) error {
 	if genesisHash == "" {
 		return errors.New("db: empty genesis hash")
 	}
@@ -136,6 +176,15 @@ func (d *DB) Publish(ctx context.Context, expected ChainState, rows []IndexedBlo
 			from := *truncateFrom
 			if !s.Initialized || from <= s.Start || from > s.Height || (len(rows) > 0 && rows[0].Block.Height != from) {
 				return errors.New("db: replacement must start immediately above a covered ancestor")
+			}
+			// Orphan removal depends on the block DELETE cascades. A restore may
+			// have changed them since this writer started. Take the lock that
+			// DELETE needs before checking, so trigger DDL cannot race the check.
+			if _, err := tx.Exec(ctx, `LOCK TABLE blocks IN ROW EXCLUSIVE MODE`); err != nil {
+				return fmt.Errorf("db: lock blocks for replacement: %w", err)
+			}
+			if err := checkSchema(ctx, tx); err != nil {
+				return fmt.Errorf("db: unsafe suffix replacement: %w", err)
 			}
 			// A template at height N is built on N-1, but may already describe a
 			// stale observation at N. Collect a fresh observation after replacement.
@@ -198,11 +247,16 @@ func (d *DB) Publish(ctx context.Context, expected ChainState, rows []IndexedBlo
 				s.Height, s.Hash = last.Height, last.Hash
 			}
 		}
+		next := ChainState{Initialized: true, Height: s.Height, Hash: s.Hash, Work: work, Pending: pending}
+		if err := next.checkPublication(expected, truncateFrom != nil); err != nil {
+			return err
+		}
 		_, err = tx.Exec(ctx, `INSERT INTO chain_state AS c
-   (start_height,tip_height,tip_hash,genesis_hash,accumulated_work,revision,verified_at)
-   VALUES ($1,$2,$3,$4,$5,1,CASE WHEN $5<>'' THEN clock_timestamp() END)
+   (start_height,tip_height,tip_hash,genesis_hash,accumulated_work,revision,verified_at,pending_height,pending_hash,pending_work)
+   VALUES ($1,$2,$3,$4,$5,1,CASE WHEN $5<>'' THEN clock_timestamp() END,$6,$7,$8)
    ON CONFLICT (singleton) DO UPDATE SET start_height=$1,tip_height=$2,tip_hash=$3,genesis_hash=$4,
-    accumulated_work=$5, revision=c.revision+1, quarantine_reason='', verified_at=excluded.verified_at`, s.Start, s.Height, s.Hash, genesisHash, work)
+    accumulated_work=$5, revision=c.revision+1, quarantine_reason='', verified_at=excluded.verified_at,
+    pending_height=$6, pending_hash=$7, pending_work=$8`, s.Start, s.Height, s.Hash, genesisHash, work, pending.Height, pending.Hash, pending.Work)
 		return err
 	})
 }
