@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -26,6 +27,37 @@ func migrationVersions(t *testing.T) []string {
 		names[i] = strings.TrimSuffix(strings.TrimPrefix(f, "migrations/"), ".up.sql")
 	}
 	return names
+}
+
+// Exercise manual rollback in reverse order on a fully migrated test schema.
+// A refusal must preserve every newer safeguard and matching ledger entry.
+func rollbackThrough(t *testing.T, d *DB, target string) error {
+	t.Helper()
+	ctx := t.Context()
+	versions := migrationVersions(t)
+	start := slices.Index(versions, target)
+	if start < 0 {
+		t.Fatalf("unknown rollback target %q", target)
+	}
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		for _, version := range slices.Backward(versions[start:]) {
+			down, err := os.ReadFile("migrations/" + version + ".down.sql")
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(ctx, string(down)); err != nil {
+				return err
+			}
+			tag, err := tx.Exec(ctx, "DELETE FROM schema_migrations WHERE version=$1", version)
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() != 1 {
+				return fmt.Errorf("missing ledger entry for %s", version)
+			}
+		}
+		return nil
+	})
 }
 
 func TestMigrationInventory(t *testing.T) {
@@ -45,7 +77,8 @@ func TestMigrationInventory(t *testing.T) {
 	}
 
 	// Both 0003 names are already in deployed ledgers. Never renumber them.
-	if len(up) < 4 || !slices.Contains(up, "0014_payment_index") || up[2] != "0003_analysis_indexes" || up[3] != "0003_kernels_outputs" {
+	if len(up) < 4 || !slices.Contains(up, "0014_payment_index") ||
+		!slices.Contains(up, "0015_explicit_checkpoint") || up[2] != "0003_analysis_indexes" || up[3] != "0003_kernels_outputs" {
 		t.Fatalf("missing migration or renamed 0003: %q", up)
 	}
 	valid := regexp.MustCompile(`^[0-9]{4}_[a-z][a-z0-9]*(_[a-z0-9]+)*$`)

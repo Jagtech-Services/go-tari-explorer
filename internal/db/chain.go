@@ -97,7 +97,7 @@ func (d *DB) Quarantine(ctx context.Context, expected ChainState, reason string)
 		if _, err := lockChain(ctx, tx, expected); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx, `INSERT INTO chain_state (quarantine_reason,revision) VALUES ($1,1)
+		_, err := tx.Exec(ctx, `INSERT INTO chain_state (singleton,quarantine_reason,revision) VALUES (true,$1,1)
    ON CONFLICT (singleton) DO UPDATE SET quarantine_reason=$1, revision=chain_state.revision+1`, reason)
 		return err
 	})
@@ -256,8 +256,8 @@ func (d *DB) publish(ctx context.Context, expected ChainState, rows []IndexedBlo
 			return err
 		}
 		_, err = tx.Exec(ctx, `INSERT INTO chain_state AS c
-   (start_height,tip_height,tip_hash,genesis_hash,accumulated_work,revision,verified_at,pending_height,pending_hash,pending_work)
-   VALUES ($1,$2,$3,$4,$5,1,CASE WHEN $5<>'' THEN clock_timestamp() END,$6,$7,$8)
+   (singleton,start_height,tip_height,tip_hash,genesis_hash,accumulated_work,revision,verified_at,pending_height,pending_hash,pending_work)
+   VALUES (true,$1,$2,$3,$4,$5,1,CASE WHEN $5<>'' THEN clock_timestamp() END,$6,$7,$8)
    ON CONFLICT (singleton) DO UPDATE SET start_height=$1,tip_height=$2,tip_hash=$3,genesis_hash=$4,
     accumulated_work=$5, revision=c.revision+1, quarantine_reason='', verified_at=excluded.verified_at,
     pending_height=$6, pending_hash=$7, pending_work=$8`, s.Start, s.Height, s.Hash, genesisHash, work, pending.Height, pending.Hash, pending.Work)

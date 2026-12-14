@@ -2,11 +2,8 @@ package db
 
 import (
 	"errors"
-	"os"
 	"strings"
 	"testing"
-
-	"github.com/jackc/pgx/v5"
 )
 
 func TestWorkComparison(t *testing.T) {
@@ -70,19 +67,7 @@ func TestPendingCheckpointMigration(t *testing.T) {
 				verified != (s.Work == "10") || verified != (s.VerifiedAt != nil) || verified && s.VerifiedAt.Unix() != 1700000000 || !verified && s.Work != "" {
 				t.Fatalf("legacy checkpoint after 0013 %+v %v", s, err)
 			}
-			downgrade, err := os.ReadFile("migrations/0013_pending_tip.down.sql")
-			if err != nil {
-				t.Fatal(err)
-			}
-			down := func() error {
-				return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
-					if _, err := tx.Exec(ctx, string(downgrade)); err != nil {
-						return err
-					}
-					_, err := tx.Exec(ctx, `DELETE FROM schema_migrations WHERE version='0013_pending_tip'`)
-					return err
-				})
-			}
+			down := func() error { return rollbackThrough(t, d, "0013_pending_tip") }
 			head := WorkAnchor{9, strings.Repeat("ab", 32), "12"}
 			if err := d.PublishPending(ctx, s, []IndexedBlock{fixture(8, "b", "a")}, nil, "g", head); err != nil {
 				t.Fatal(err)

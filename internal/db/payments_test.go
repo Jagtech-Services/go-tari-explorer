@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"math"
-	"os"
 	"strings"
 	"testing"
 
@@ -184,19 +183,7 @@ func TestPaymentMigrationAndRollback(t *testing.T) {
 	if e := d.Pool.QueryRow(ctx, `SELECT payment_input_count IS NULL AND payment_reference IS NULL AND output_hash IS NULL AND minimum_value_promise IS NULL FROM blocks JOIN outputs ON block_height=height WHERE height=7`).Scan(&ok); e != nil || !ok {
 		t.Fatal("legacy rows acquired fabricated coverage", e)
 	}
-	down, e := os.ReadFile("migrations/0014_payment_index.down.sql")
-	if e != nil {
-		t.Fatal(e)
-	}
-	rollback := func() error {
-		return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
-			if _, e := tx.Exec(ctx, string(down)); e != nil {
-				return e
-			}
-			_, e := tx.Exec(ctx, "DELETE FROM schema_migrations WHERE version='0014_payment_index'")
-			return e
-		})
-	}
+	rollback := func() error { return rollbackThrough(t, d, "0014_payment_index") }
 	if e := rollback(); e != nil {
 		t.Fatal(e)
 	}

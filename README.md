@@ -2,7 +2,7 @@
 
 A Tari base-layer explorer for MainNet, Esmeralda and LocalNet. A Go indexer follows a base node into PostgreSQL. A separate HTTP service serves HTML, PNG and JSON. Three optional pollers record observations that cannot all be recovered from the chain.
 
-**Upgrading an existing deployment** — keep the old database intact. Migration 0012 quarantines pre-checkpoint rows. Rebuild those into a fresh database and reconcile against a separate archival source before switching traffic. Migration 0013 preserves the head observed during catch-up. Migration 0014 adds payment creation and spend indexes. Existing rows start with unknown payment coverage. Drain older processes and refresh from archival block bodies on a separate candidate before relying on historical search. Follow the [upgrade and rollback procedure](docs/operations.md#upgrade-and-reconcile).
+**Upgrading an existing deployment** — keep the old database intact. Migration 0012 quarantines pre-checkpoint rows. Rebuild those into a fresh database and reconcile against a separate archival source before switching traffic. Migration 0013 preserves the head observed during catch-up. Migration 0014 adds payment creation and spend indexes. Existing rows start with unknown payment coverage. Migration 0015 rejects checkpoint writes from older indexers. Drain older processes and refresh from archival block bodies on a separate candidate before relying on historical search. Follow the [upgrade and rollback procedure](docs/operations.md#upgrade-and-reconcile).
 
 ## Start a fresh instance
 
