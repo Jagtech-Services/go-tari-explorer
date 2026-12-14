@@ -7,7 +7,9 @@ package server
 import (
 	"math"
 
+	"github.com/Jagtech-Services/go-tari-explorer/internal/analysis"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/chartrender"
+	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
 )
 
 // analysisTableView is what templates/analysis_view.html renders as the data table.
@@ -70,6 +72,27 @@ func seriesTable(points []chartrender.Point, order []string, format func(chartre
 			}
 		}
 		table.Rows[i] = analysisTableRow{Height: formatBucketHeight(pt.X), Values: values}
+	}
+	return table
+}
+
+// The database rounds raw target means from exact sums. Do not route those
+// digits through a chart's binary64 coordinates before displaying them.
+func groupedMean(decimal string) string {
+	whole, fraction, _ := cutLastDot(decimal)
+	return groupDigits(whole) + "." + fraction
+}
+
+func newDifficultyTable(rows []db.DifficultyBucketRow) *analysisTableView {
+	table := &analysisTableView{Columns: append([]string{"Height"}, analysis.AlgoOrder...), Rows: make([]analysisTableRow, len(rows))}
+	for i, row := range rows {
+		values := []string{"n/a", "n/a", "n/a", "n/a"}
+		for j, mean := range []*string{row.RXMDecimal, row.RXTDecimal, row.C29Decimal, row.SHA3XDecimal} {
+			if mean != nil {
+				values[j] = groupedMean(*mean)
+			}
+		}
+		table.Rows[i] = analysisTableRow{Height: humanizeUint(row.BucketStart), Values: values}
 	}
 	return table
 }

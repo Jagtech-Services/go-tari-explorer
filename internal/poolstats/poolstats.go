@@ -1,20 +1,7 @@
-// Package poolstats fetches pool-wide (not per-miner) statistics from a mining pool's
-// stats API and exposes them through a small provider interface, so the server package
-// never depends directly on any one pool backend's HTTP shape.
-//
-// The initial (and currently only) implementation, HTTPClient, talks to a nodejs-pool /
-// node-cryptonote-pool-derived backend (confirmed live at
-// https://pool.rxt.tari.jagtech.io/ as of 2026-08-17) via its plain JSON REST endpoints
-// (GET /api/pool/stats, etc). That backend is expected to be rebuilt/replaced over time
-// (see the SupportXMR Go-rewrite effort) - callers (internal/server) should depend only
-// on the PoolStatsProvider interface below, never on HTTPClient or its request/response
-// shapes directly, so swapping the backend implementation later is a drop-in change.
-//
-// Only /api/pool/stats is fetched for v1. /api/network/stats and /api/pool/blocks are
-// deliberately out of scope for now (see README "What's deliberately deferred"). No
-// per-miner/per-worker/per-address data is fetched or modeled anywhere in this package -
-// Tari is MimbleWimble (no public address model), and no such endpoint is confirmed to
-// exist on this backend; don't add one without re-confirming a real endpoint first.
+// Package poolstats reads aggregate reports from the configured external pool.
+// These reports are independent of the indexed chain. The client uses fixed
+// paths and exports only the documented, public fields. Miner and finder data
+// are deliberately excluded.
 package poolstats
 
 import (
@@ -85,6 +72,7 @@ type PoolStatsProvider interface {
 type HTTPClient struct {
 	baseURL string
 	client  *http.Client
+	slots   chan struct{}
 }
 
 // NewHTTPClient constructs an HTTPClient against baseURL (no trailing slash required).
@@ -97,7 +85,11 @@ func NewHTTPClient(baseURL string, httpClient *http.Client) *HTTPClient {
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: defaultTimeout}
 	}
-	return &HTTPClient{baseURL: trimTrailingSlash(baseURL), client: httpClient}
+	// Do not follow redirects off the configured aggregate endpoints. Alter
+	// only our own copy of the client, preserving the caller's transport.
+	client := *httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &HTTPClient{baseURL: trimTrailingSlash(baseURL), client: &client, slots: make(chan struct{}, 12)}
 }
 
 func trimTrailingSlash(s string) string {
@@ -164,39 +156,57 @@ func checkFreshness(h http.Header, now time.Time) error {
 	return nil
 }
 
-// GetStats fetches and normalizes GET {baseURL}/api/pool/stats.
-func (c *HTTPClient) GetStats(ctx context.Context) (PoolStats, error) {
-	url := c.baseURL + "/api/pool/stats"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+// Bound the aggregate concurrency across all three feeds. Reject overload
+// immediately so queued clients do not pin handler goroutines or stale data.
+func (c *HTTPClient) getJSON(ctx context.Context, path string, out any) error {
+	select {
+	case c.slots <- struct{}{}:
+		defer func() { <-c.slots }()
+	default:
+		return fmt.Errorf("poolstats: request limit reached")
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {
-		return PoolStats{}, fmt.Errorf("poolstats: build request: %w", err)
+		return fmt.Errorf("poolstats: invalid endpoint")
 	}
 	req.Header.Set("Cache-Control", "no-cache")
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return PoolStats{}, fmt.Errorf("poolstats: fetch %s: %w", url, err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("poolstats: fetch %s failed", path)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return PoolStats{}, fmt.Errorf("poolstats: fetch %s: unexpected status %d", url, resp.StatusCode)
+		return fmt.Errorf("poolstats: %s returned HTTP %d", path, resp.StatusCode)
 	}
-
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxStatsBytes+1))
 	if err != nil {
-		return PoolStats{}, fmt.Errorf("poolstats: read: %w", err)
+		return fmt.Errorf("poolstats: read %s failed", path)
 	}
 	if len(body) > maxStatsBytes {
-		return PoolStats{}, fmt.Errorf("poolstats: response exceeds %d bytes", maxStatsBytes)
+		return fmt.Errorf("poolstats: response exceeds %d bytes", maxStatsBytes)
 	}
-	now := time.Now()
-	if err := checkFreshness(resp.Header, now); err != nil {
+	if err := checkFreshness(resp.Header, time.Now()); err != nil {
+		return err
+	}
+	// Avoid copying upstream payloads or request URLs into error logs.
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("poolstats: invalid JSON for %s", path)
+	}
+	return nil
+}
+
+// GetStats fetches and normalizes the aggregate counters.
+func (c *HTTPClient) GetStats(ctx context.Context) (PoolStats, error) {
+	var parsed poolStatsResponse
+	if err := c.getJSON(ctx, "/api/pool/stats", &parsed); err != nil {
 		return PoolStats{}, err
 	}
-	var parsed poolStatsResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return PoolStats{}, fmt.Errorf("poolstats: decode: %w", err)
-	}
+	now := time.Now()
 	p := parsed.PoolStatistics
 	// Pointer fields distinguish a valid zero from absent or null data.
 	for name, v := range map[string]*int64{

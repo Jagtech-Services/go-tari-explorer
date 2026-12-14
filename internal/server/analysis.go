@@ -29,7 +29,7 @@ func (s *Server) analysisRequest(w http.ResponseWriter, r *http.Request) (analys
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			writeJSONError(w, status, message)
 		} else {
-			http.Error(w, message, status)
+			pageError(w, r, message, status)
 		}
 		return analysisParams{}, false
 	}
@@ -79,6 +79,11 @@ func (s *Server) analysisRequest(w http.ResponseWriter, r *http.Request) (analys
 	// Count aligned buckets, including a partial bucket at either end.
 	if p.To/p.BucketSize-p.From/p.BucketSize >= chartrender.MaxPoints {
 		return reject(400, fmt.Sprintf("Increase bucket size or select at most %d buckets", chartrender.MaxPoints))
+	}
+	if err := s.DB.CheckHeaderSpan(r.Context(), requestState(r), p.From, p.To); err != nil {
+		log.Printf("server: check analysis interval: %v", err)
+		unavailable(w, r)
+		return analysisParams{}, false
 	}
 	return p, true
 }
@@ -175,7 +180,7 @@ func (s *Server) handleAnalysisChart(w http.ResponseWriter, r *http.Request) {
 	chart, err := s.analysisChart(r, name, &data, pngOnly)
 	if err != nil {
 		log.Printf("server: analysis %s: %v", name, err)
-		http.Error(w, "Unable to load chart data", http.StatusInternalServerError)
+		pageError(w, r, "Unable to load chart data", http.StatusInternalServerError)
 		return
 	}
 	if pngOnly {
@@ -233,7 +238,15 @@ func (s *Server) analysisChart(r *http.Request, name string, data *analysisViewD
 	case "difficulty":
 		data.Title = "Difficulty"
 		data.Difficulty = true
-		points, order, err = analysis.Difficulty(ctx, s.DB, size, from, to)
+		rows, err := s.DB.DifficultyBucketAvg(ctx, size, from, to)
+		if err != nil {
+			return nil, err
+		}
+		if !pngOnly {
+			data.Table = newDifficultyTable(rows)
+		}
+		points = analysis.DifficultyPoints(rows)
+		return chartrender.LinePanelChart(p.chartGrid(points), analysis.AlgoOrder, "Mean raw target difficulty by algorithm", xLabel, nil)
 	case "rewards-by-algo":
 		data.Title = "Rewards by Algo"
 		data.Rewards = true
@@ -252,11 +265,8 @@ func (s *Server) analysisChart(r *http.Request, name string, data *analysisViewD
 		if data.Rewards {
 			data.Table = newRewardsTableView(points, order)
 		} else {
-			data.Table = newAnalysisTableView(points, order, !data.Difficulty)
+			data.Table = newAnalysisTableView(points, order, true)
 		}
-	}
-	if data.Difficulty {
-		return chartrender.LinePanelChart(p.chartGrid(points), order, "Mean raw target difficulty by algorithm", xLabel, nil)
 	}
 	unit := "Blocks"
 	if data.Rewards {

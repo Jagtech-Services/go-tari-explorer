@@ -13,7 +13,7 @@
     {{else if .Error}}
     <p class="search-status search-error">{{.Error}}</p>
     {{else}}
-    <p class="search-status search-found">Status: <strong class="tx-state-{{.Result.State}}">{{.Result.State}}</strong> at {{.Observed}}</p>
+    <p class="search-status search-found">Status: <strong class="tx-state-{{.Result.State}}">{{.Result.State}}</strong> at {{.Observed.Format "2006-01-02T15:04:05Z"}}</p>
     {{end}}
 {{end}}
 {{end}}

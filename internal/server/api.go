@@ -1,23 +1,6 @@
-// This file adds a dedicated /api/* JSON namespace alongside internal/server's
-// existing HTML+HTMX views (server.go/analysis.go/mempool.go), per
-// DISPATCH_BRIEF_JSON_API_PHASE1.md: a Tari user asked for a JSON API "similar to
-// https://textexplore.tari.com/?json" on this (L1) repo, matching the settled design
-// already shipped on the sibling go-tari-ootle-explorer (L2/Ootle) repo - a SEPARATE
-// `/api/*` route namespace, not a `?json=1` query-param alias bolted onto the existing
-// HTML routes (which this file leaves entirely untouched).
-//
-// This is Phase 1 of 2: core Postgres-backed data (blocks/pool-stats/analysis) plus the
-// real live tip-info and a health check. Phase 2 (a separate dispatch) covers
-// search/tx-state/mempool - the live-GRPC, rate-limited routes not touched here.
-//
-// Every /api/* route below mirrors one existing HTML route's Store/DB query and
-// pagination/filter semantics (see each handler's own doc comment for exactly which
-// one), but returns the raw db.*/poolstats.* row types (JSON-tagged directly on the
-// structs themselves - see db.Block/db.Kernel/db.Output/db.*BucketRow's own doc
-// comments in internal/db, and poolstats.PoolStats's own doc comment) instead of going
-// through server.go's HTML-only view adapters (blockView, poolStatsView, etc.) - those
-// exist purely for template display methods like TimeString()/HashRateDisplay() and
-// have no bearing on this JSON surface.
+// JSON routes share block and report queries with the HTML views. See
+// exact.go for lossless decimal fields, live_api.go for search, transaction
+// state and mempool routes, and pool.go for external pool observations.
 package server
 
 import (
@@ -26,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"strconv"
 	"time"
@@ -40,7 +22,7 @@ import (
 )
 
 // MaxAPILimit caps a client-supplied ?limit= on /api/blocks - a JSON API consumer
-// could otherwise request an unbounded page size, unlike the HTML/HTMX blocks list
+// could otherwise request an unbounded page size, unlike the HTML blocks list
 // which only ever requests PageSize at a time.
 const MaxAPILimit = 100
 
@@ -87,29 +69,25 @@ func parseAPILimit(raw string, defaultLimit int) (int, error) {
 // handleAPIBlocks serves GET /api/blocks: a JSON array of db.Block rows, the same
 // before-cursor + limit pagination shape handleBlocksList/handleBlocksPartial (GET /
 // and GET /blocks/partial) already use (s.DB.ListBlocks) - a JSON caller doesn't need
-// the HTML routes' "full page vs HTMX rows-only partial" split, so this collapses both
+// the HTML routes' "full page vs rows-only partial" split, so this collapses both
 // into one endpoint. ?before=<height> defaults to math.MaxInt64 (first page) when
 // omitted; ?limit=<n> defaults to PageSize (25), clamped to MaxAPILimit (100).
 func (s *Server) handleAPIBlocks(w http.ResponseWriter, r *http.Request) {
-	before := int64(math.MaxInt64)
-	if raw := r.URL.Query().Get("before"); raw != "" {
-		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || v < 0 {
-			writeJSONError(w, http.StatusBadRequest, "invalid before parameter")
-			return
-		}
-		before = v
-	}
-	limit, err := parseAPILimit(r.URL.Query().Get("limit"), PageSize)
+	before, q, err := blockCursor(r)
 	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid before parameter")
+		return
+	}
+	limit, err := parseAPILimit(q.Get("limit"), PageSize)
+	if err != nil || q.Has("limit") && (len(q["limit"]) != 1 || q.Get("limit") == "") {
 		writeJSONError(w, http.StatusBadRequest, "invalid limit parameter")
 		return
 	}
 
-	blocks, err := s.DB.ListBlocks(r.Context(), before, limit)
+	blocks, err := s.listedBlocks(r.Context(), requestState(r), before, limit)
 	if err != nil {
 		log.Printf("server: api: list blocks: %v", err)
-		writeJSONError(w, http.StatusInternalServerError, "failed to load blocks")
+		unavailable(w, r)
 		return
 	}
 	writeJSON(w, http.StatusOK, project(blocks, exactBlock))
@@ -133,7 +111,7 @@ func (s *Server) handleAPIBlockDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	detail, err := s.DB.BlockDetail(r.Context(), height)
+	detail, err := s.indexedDetail(r, height)
 	block := detail.Block
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -141,14 +119,16 @@ func (s *Server) handleAPIBlockDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		log.Printf("server: api: get block %d: %v", height, err)
-		writeJSONError(w, http.StatusInternalServerError, "failed to load block")
+		unavailable(w, r)
 		return
 	}
 
 	writeJSON(w, http.StatusOK, apiBlockDetail{
 		Block:   exactBlock(block),
 		Kernels: project(detail.Kernels, func(k db.Kernel) apiKernel { return apiKernel{k, k.Fee, k.LockHeight} }),
-		Outputs: project(detail.Outputs, func(o db.Output) apiOutput { return apiOutput{o, o.Maturity} }),
+		Outputs: project(detail.Outputs, func(o db.Output) apiOutput {
+			return apiOutput{Output: o, MaturityExact: o.Maturity, InstanceSuffix: coinbaseSuffix(o)}
+		}),
 	})
 }
 

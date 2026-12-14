@@ -1,10 +1,9 @@
 // Package server implements a minimal HTTP server (Go's standard net/http +
-// html/template, HTMX for the "load more" pagination interaction) rendering a paginated
+// html/template) rendering a paginated
 // blocks list, a single block detail page (including its per-kernel/per-output
 // breakdown), a transaction search page, and a live transaction-state check, reading
 // from the same Postgres tables the indexer writes to (plus, for search/tx-state, live
-// GRPC calls to the base node via internal/txsearch). No JS framework/build step - HTMX
-// is loaded from a CDN script tag in the layout template.
+// GRPC calls to the base node via internal/txsearch).
 package server
 
 import (
@@ -14,7 +13,6 @@ import (
 	"fmt"
 	"html/template"
 	"log"
-	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -34,7 +32,7 @@ import (
 //go:embed templates/*.html
 var templateFS embed.FS
 
-// PageSize is the number of blocks returned per page/HTMX "load more" request.
+// PageSize is the number of blocks returned per page.
 const PageSize = 25
 
 // recentBlocksStatsSample is how many of the most-recently-indexed blocks the front
@@ -80,14 +78,11 @@ type Server struct {
 	mempoolTmpl        *template.Template
 	mempoolHistoryTmpl *template.Template
 	// apiDocsTmpl is a standalone page (Swagger UI's own layout would clash with
-	// layout.html's HTMX-driven blocks-list page, so this is parsed on its own,
+	// layout.html's blocks-list page, so this is parsed on its own,
 	// not layered on top of layout.html like every other *Tmpl field above) - see
 	// templates/api_docs.html's own doc comment and handleAPIDocs in api.go.
 	apiDocsTmpl *template.Template
-	// searchRateLimiter is applied (via rateLimitMiddleware, see ratelimit.go) to
-	// every route that triggers a live GRPC call out to the operator's own base node
-	// per request: /search, /tx-state, /mempool, /mempool/history, and / (the front
-	// page now also fetches live mempool stats, see handleBlocksList).
+	// Shared by the homepage, tip, lookup and mempool routes.
 	searchRateLimiter *ipRateLimiter
 }
 
@@ -162,43 +157,35 @@ func New(database *db.DB, poolStatsProvider poolstats.PoolStatsProvider, poolSta
 		mempoolTmpl:        mempoolTmpl,
 		mempoolHistoryTmpl: mempoolHistoryTmpl,
 		apiDocsTmpl:        apiDocsTmpl,
-		// One rate limiter shared by /search, /tx-state, /mempool, /mempool/history,
-		// and / - all of them trigger the same kind of live GRPC call out to the
-		// base node (or, for /, a Postgres query plus that same live call for its
-		// mempool-stats panel), so they share one per-IP budget rather than each
-		// getting their own independent allowance (which would multiply the
-		// effective GRPC-call rate a single IP could sustain).
-		searchRateLimiter: newIPRateLimiter(defaultRateLimitPerSecond, defaultRateLimitBurst),
+		searchRateLimiter:  newIPRateLimiter(defaultRateLimitPerSecond, defaultRateLimitBurst),
 	}, nil
 }
 
-// Handler builds the top-level http.Handler with all routes registered. Routes that
-// trigger a live GRPC call to the operator's configured base node per request
-// (/search, /tx-state, /mempool - and, now that it also renders a live mempool-stats
-// panel, / itself) are wrapped in s.searchRateLimiter.rateLimitMiddleware - see
-// ratelimit.go's doc comment for why. /mempool/history is a Postgres-only read (like
-// the /analysis/* pages) but is wrapped anyway per this feature's design: it's a
-// child page of /mempool, reachable from it, and keeping the whole /mempool subtree
-// under one consistent policy is simpler than explaining why one of its two pages is
-// exempt. Its companion /mempool/history.png PNG endpoint is left unwrapped,
-// consistent with /analysis/*.png never being wrapped either.
-//
-// A dedicated /api/* JSON namespace (internal/server/api.go) is registered alongside
-// the above HTML+HTMX routes, not merged into them - see that file's package doc
-// comment. /api/tip-info joins the same rate-limited set as /search/tx-state/mempool/
-// (it triggers the same kind of live per-request base-node GRPC call); every other
-// /api/* route is Postgres-only (or, for /api/pool-stats, outbound-HTTP-only) and is
-// left unwrapped, mirroring /analysis/*'s own precedent.
+// Handler uses the same per-client budget for live RPCs across HTML and
+// JSON, including the mempool history handlers. Cached pool data and
+// indexed charts have separate request paths.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", s.searchRateLimiter.rateLimitMiddleware(s.handleBlocksList))
-	mux.HandleFunc("GET /blocks/partial", s.handleBlocksPartial)
-	mux.HandleFunc("GET /blocks/{height}", s.handleBlockDetail)
-	mux.HandleFunc("GET /pool-stats", s.handlePoolStats)
-	mux.HandleFunc("GET /analysis", s.handleAnalysisIndex)
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		pageError(w, r, "This page does not exist.", http.StatusNotFound)
+	})
+	// Older pages read only the indexed rows. Only the first page fetches
+	// live mempool data and consumes the live request budget.
+	home := s.searchRateLimiter.rateLimitMiddleware(s.handleBlocksList)
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("before") != "" {
+			s.handleBlocksList(w, r)
+			return
+		}
+		home(w, r)
+	})
+	mux.HandleFunc("GET /blocks/partial", s.indexed(s.handleBlocksPartial))
+	mux.HandleFunc("GET /blocks/{height}", s.indexed(s.handleBlockDetail))
+	s.registerPoolRoutes(mux)
+	mux.HandleFunc("GET /analysis", s.indexed(s.handleAnalysisIndex))
 	for _, name := range []string{"algo-distribution", "pool-share", "pool-algo-breakdown", "block-time", "difficulty", "rewards-by-algo", "rewards-by-pool"} {
-		mux.HandleFunc("GET /analysis/"+name, s.handleAnalysisChart)
-		mux.HandleFunc("GET /analysis/"+name+".png", s.handleAnalysisChart)
+		mux.HandleFunc("GET /analysis/"+name, s.indexed(s.handleAnalysisChart))
+		mux.HandleFunc("GET /analysis/"+name+".png", s.indexed(s.handleAnalysisChart))
 	}
 	mux.HandleFunc("GET /search", s.searchRateLimiter.rateLimitMiddleware(s.handleSearch))
 	mux.HandleFunc("GET /tx-state", s.searchRateLimiter.rateLimitMiddleware(s.handleTxState))
@@ -206,36 +193,27 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /mempool/history", s.searchRateLimiter.rateLimitMiddleware(s.handleMempoolHistory))
 	mux.HandleFunc("GET /mempool/history.png", s.handleMempoolHistoryPNG)
 
-	// /api/* - see internal/server/api.go's package doc comment. /api/tip-info is
-	// wrapped in s.searchRateLimiter same as /search/tx-state/mempool/ above: it
-	// triggers exactly the same kind of live per-request GRPC call out to the
-	// operator's configured base node, so it shares that budget rather than getting
-	// its own independent allowance. Every other /api/* route below is a Postgres-only
-	// (or, for /api/pool-stats, outbound-HTTP-only) read, matching /analysis/*'s own
-	// unwrapped precedent.
-	mux.HandleFunc("GET /api/blocks", s.handleAPIBlocks)
-	mux.HandleFunc("GET /api/blocks/{height}", s.handleAPIBlockDetail)
+	s.registerLiveAPI(mux)
+	mux.HandleFunc("GET /api/blocks", s.indexed(s.handleAPIBlocks))
+	mux.HandleFunc("GET /api/blocks/{height}", s.indexed(s.handleAPIBlockDetail))
 	mux.HandleFunc("GET /api/pool-stats", s.handleAPIPoolStats)
-	mux.HandleFunc("GET /api/analysis/algo-distribution", s.handleAPIAnalysisAlgoDistribution)
-	mux.HandleFunc("GET /api/analysis/pool-share", s.handleAPIAnalysisPoolShare)
-	mux.HandleFunc("GET /api/analysis/pool-algo-breakdown", s.handleAPIAnalysisPoolAlgoBreakdown)
-	mux.HandleFunc("GET /api/analysis/block-time", s.handleAPIAnalysisBlockTime)
-	mux.HandleFunc("GET /api/analysis/difficulty", s.handleAPIAnalysisDifficulty)
-	mux.HandleFunc("GET /api/analysis/rewards-by-algo", s.handleAPIAnalysisRewardsByAlgo)
-	mux.HandleFunc("GET /api/analysis/rewards-by-pool", s.handleAPIAnalysisRewardsByPool)
+	mux.HandleFunc("GET /api/analysis/algo-distribution", s.indexed(s.handleAPIAnalysisAlgoDistribution))
+	mux.HandleFunc("GET /api/analysis/pool-share", s.indexed(s.handleAPIAnalysisPoolShare))
+	mux.HandleFunc("GET /api/analysis/pool-algo-breakdown", s.indexed(s.handleAPIAnalysisPoolAlgoBreakdown))
+	mux.HandleFunc("GET /api/analysis/block-time", s.indexed(s.handleAPIAnalysisBlockTime))
+	mux.HandleFunc("GET /api/analysis/difficulty", s.indexed(s.handleAPIAnalysisDifficulty))
+	mux.HandleFunc("GET /api/analysis/rewards-by-algo", s.indexed(s.handleAPIAnalysisRewardsByAlgo))
+	mux.HandleFunc("GET /api/analysis/rewards-by-pool", s.indexed(s.handleAPIAnalysisRewardsByPool))
 	mux.HandleFunc("GET /api/tip-info", s.searchRateLimiter.rateLimitMiddleware(s.handleAPITipInfo))
 	mux.HandleFunc("GET /api/health", s.handleAPIHealth)
 
-	// OpenAPI 3.0 spec + served Swagger UI - per DISPATCH_BRIEF_OPENAPI.md. /api/spec
-	// is Postgres-only-independent (it just serves the embedded docs.OpenAPISpecYAML,
-	// see api.go's handleAPISpec), so it's left unwrapped like every other read-only
-	// /api/* route above; /api/docs serves a minimal Swagger UI page pointed at it.
+	// Serve the embedded OpenAPI specification and its Swagger UI.
 	mux.HandleFunc("GET /api/spec", s.handleAPISpec)
 	mux.HandleFunc("GET /api/docs", s.handleAPIDocs)
 	mux.HandleFunc("GET /api/ready", s.handleReady)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	mux.HandleFunc("GET /api/", func(w http.ResponseWriter, r *http.Request) { writeJSONError(w, 404, "unknown API endpoint") })
-	return s.withCoverage(mux)
+	return mux
 }
 
 // blockView adapts db.Block for template rendering (human-friendly timestamp, pool
@@ -323,14 +301,8 @@ type recentBlocksStatsView struct {
 	db.RecentBlocksStats
 }
 
-// algoGlanceRow is one row of the front page's "At a Glance" Algo breakdown table,
-// merging db.RecentBlocksStats' per-algo Count/AvgDifficulty (recentBlocksStatsSample
-// window), db.LatestTemplateDifficultySnapshots' live per-algo NEXT-block target
-// difficulty, and db.LatestDifficultySnapshots' per-algo ALREADY-MINED
-// raw-vs-TIP-004-adjusted difficulty pair into a single row - see
-// newAlgoGlanceRows. Plain fields (not embedding+methods like the old
-// algoCountRowView) since every *Display field is computed once at merge time, where
-// the graceful zero-value/"—" defaults are simplest to apply.
+// algoGlanceRow places a recent sample, a fresh next-block template and
+// the most recent canonical block for one algorithm on the same row.
 type algoGlanceRow struct {
 	Algo                     string
 	Count                    int64
@@ -338,41 +310,13 @@ type algoGlanceRow struct {
 	AvgDifficultyDisplay     string
 	CurrentDifficultyDisplay string
 
-	// LastMinedDifficultyDisplay / LastMinedAdjustedDifficultyDisplay are the raw
-	// ("recorded") and TIP-004 backoff-adjusted ("real") target difficulty the algo's
-	// single most-recently-indexed block actually had, sourced from
-	// db.LatestDifficultySnapshots (see newAlgoGlanceRows) - NOT to be confused with
-	// CurrentDifficultyDisplay above, which is the forward-looking NEXT block's
-	// target straight off the live daemon (db.LatestTemplateDifficultySnapshots).
-	// LastMinedAdjustedDifficultyDisplay is "—" (not "0") whenever the underlying
-	// adjusted_difficulty is genuinely NULL/missing - either because there's no
-	// difficulty_snapshots row at all for this algo yet, or because that row's
-	// AdjustedDifficulty hasn't been captured - since a real 0 is never a valid
-	// network difficulty and must not be confused with "not yet captured" (see
-	// migrations/0010_adjusted_difficulty.up.sql).
 	LastMinedDifficultyDisplay         string
 	LastMinedAdjustedDifficultyDisplay string
 }
 
-// newAlgoGlanceRows merges algos (db.RecentBlocksStats.Algos, the last-N-blocks
-// pool/algo-breakdown sample), templateSnapshots (db.LatestTemplateDifficultySnapshots,
-// the live per-algo NEXT-block target difficulty, read straight off the base-node
-// daemon's block template rather than any already-mined block - see
-// db.TemplateDifficultySnapshot's doc comment), and lastMined
-// (db.LatestDifficultySnapshots, the raw/adjusted difficulty pair for each algo's
-// single most-recently-indexed ALREADY-MINED block - see db.DifficultySnapshot's doc
-// comment) into a fixed-shape []algoGlanceRow: always exactly len(analysis.AlgoOrder)
-// rows, one per algo, in analysis.AlgoOrder's order (RXM, RXT, C29, SHA3X) regardless
-// of what order/subset any input arrived in. An algo missing from algos gets
-// Count=0/AvgDifficultyDisplay="0.00"; an algo missing from templateSnapshots gets
-// CurrentDifficultyDisplay="0" (pre-existing behavior, unchanged); an algo missing
-// from lastMined, or present but with a NULL AdjustedDifficulty, gets
-// LastMinedDifficultyDisplay/LastMinedAdjustedDifficultyDisplay="—" - deliberately not
-// "0", since unlike the other two defaults this field must never let a genuinely
-// missing/NULL value look like a real captured 0 (see algoGlanceRow's doc comment).
-// Callers pass nil for any slice (e.g. on a DB-query failure) to degrade every row to
-// that input's default rather than omitting the row or erroring. Pure/pass-by-value -
-// no DB access - so it's easily unit-tested without a live database.
+// newAlgoGlanceRows always lists all supported algorithms. A zero count
+// is meaningful. A missing mean, target or adjustment is displayed as a dash.
+// Last-mined data comes from the index even if the history poller is down.
 func newAlgoGlanceRows(algos []db.AlgoCountRow, templateSnapshots []db.TemplateDifficultySnapshot, lastMined []db.DifficultySnapshot) []algoGlanceRow {
 	countByAlgo := make(map[string]db.AlgoCountRow, len(algos))
 	for _, a := range algos {
@@ -398,7 +342,9 @@ func newAlgoGlanceRows(algos []db.AlgoCountRow, templateSnapshots []db.TemplateD
 		}
 		if a, ok := countByAlgo[algo]; ok {
 			row.Count = a.Count
-			if a.AvgDifficulty > 0 {
+			if a.AvgDifficultyDecimal != nil {
+				row.AvgDifficultyDisplay = groupedMean(*a.AvgDifficultyDecimal)
+			} else if a.AvgDifficulty > 0 {
 				row.AvgDifficultyDisplay = humanizeFloat(a.AvgDifficulty, 2)
 			}
 		}
@@ -419,79 +365,88 @@ func newAlgoGlanceRows(algos []db.AlgoCountRow, templateSnapshots []db.TemplateD
 	return out
 }
 
-// handleBlocksList serves the front page: the paginated blocks table (unchanged from
-// before this feature) plus two "at a glance" panels - a last-100-blocks pool/algo
-// breakdown (db.RecentBlocksStats, task 5a) whose Algo table also carries a live
-// per-algo "current block diff" column (db.LatestTemplateDifficultySnapshots,
-// populated by the separate cmd/template-difficulty-poller
-// process/internal/templatepoller.Poller - NOT a query run inline on every page
-// render - showing the forward-looking NEXT-block target difficulty for the algo's
-// most-recently-observed block template, straight off the live base-node daemon,
-// distinct from (and not lagged/smoothed like) RecentBlocksStats' AvgDifficulty) and a
-// per-algo raw-vs-TIP-004-adjusted pair for the algo's most-recently-MINED block
-// (db.LatestDifficultySnapshots, populated by cmd/difficulty-poller -
-// internal/difficultypoller.Poller - also not a query run inline here), both merged in
-// via newAlgoGlanceRows - and a live mempool-stats summary (task 5b, the same
-// GetMempoolStats numbers /mempool shows, condensed). Both panels degrade to an inline
-// error message (or, for the difficulty columns specifically, a silent per-algo
-// default - see newAlgoGlanceRows) rather than failing the whole page: a query error
-// or an unconfigured/failing s.Node is not reason enough to 500 a page whose main
-// content (the blocks table) loaded fine.
+// The block list, current targets and recent aggregates use one SQL
+// snapshot. The live mempool summary is observed separately after release.
 func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
-	before := int64(math.MaxInt64)
-	if raw := r.URL.Query().Get("before"); raw != "" {
-		val, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || val < 0 {
-			http.Error(w, "invalid before parameter", 400)
-			return
-		}
-		before = val
-	}
-	blocks, err := s.DB.ListBlocks(r.Context(), before, PageSize+1)
+	before, q, err := blockCursor(r)
 	if err != nil {
-		http.Error(w, "failed to load blocks", http.StatusInternalServerError)
-		log.Printf("server: list blocks: %v", err)
+		pageError(w, r, "invalid before parameter", 400)
 		return
 	}
-
-	page := paginate(blocks)
+	historical := q.Has("before")
 	data := struct {
 		Blocks            blockPage
+		Historical        bool
+		NewerBefore       uint64
 		State             db.ChainState
 		RecentStats       recentBlocksStatsView
 		RecentStatsError  string
 		MempoolStats      *mempoolStatsView
 		MempoolStatsError string
 		AlgoGlance        []algoGlanceRow
-	}{Blocks: page, State: requestState(r)}
-
-	recentStats, err := s.DB.RecentBlocksStats(r.Context(), recentBlocksStatsSample, analysis.DefaultPoolTagMappings)
-	if err != nil {
-		log.Printf("server: recent blocks stats: %v", err)
-		data.RecentStatsError = "unable to load recent-blocks stats"
-	} else {
-		data.RecentStats = recentBlocksStatsView{recentStats}
+	}{}
+	if s.DB == nil {
+		unavailable(w, r)
+		return
 	}
-
-	var currentDiff []db.TemplateDifficultySnapshot
-	if before == math.MaxInt64 && len(blocks) > 0 {
-		currentDiff, err = s.DB.CurrentTemplates(r.Context(), blocks[0].Height, blocks[0].Hash, time.Now().Add(-15*time.Second))
+	st, err := s.loadIndex(r.Context(), func(ctx context.Context, st db.ChainState) error {
+		blocks, err := s.listedBlocks(ctx, st, before, PageSize+1)
 		if err != nil {
-			log.Printf("server: template snapshots: %v", err)
+			return err
 		}
+		data.Blocks = paginate(blocks)
+		data.State = st
+		if historical {
+			data.Historical = true
+			// At or above the newest page, the latest-blocks link suffices.
+			if len(blocks) > 0 && st.Height > blocks[0].Height+PageSize {
+				data.NewerBefore = blocks[0].Height + PageSize + 1
+			}
+			return nil
+		}
+
+		if st.Initialized && st.Height-st.Start+1 > uint64(len(blocks)) {
+			first := st.Height + 1 - min(st.Height-st.Start+1, uint64(recentBlocksStatsSample))
+			if err := s.DB.CheckHeaderSpan(ctx, st, first, st.Height); err != nil {
+				return err
+			}
+		}
+		recentStats, err := s.DB.RecentBlocksStats(ctx, recentBlocksStatsSample, analysis.DefaultPoolTagMappings)
+		if err != nil {
+			log.Printf("server: recent blocks stats: %v", err)
+			data.RecentStatsError = "unable to load recent-blocks stats"
+		} else {
+			data.RecentStats = recentBlocksStatsView{recentStats}
+		}
+
+		var currentDiff []db.TemplateDifficultySnapshot
+		if len(blocks) > 0 {
+			currentDiff, err = s.DB.CurrentTemplates(ctx, blocks[0].Height, blocks[0].Hash, time.Now().Add(-15*time.Second))
+			if err != nil {
+				log.Printf("server: template snapshots: %v", err)
+			}
+		}
+		mined, err := s.DB.CurrentDifficultyPerAlgo(ctx)
+		if err != nil {
+			log.Printf("server: last mined: %v", err)
+		}
+		var last []db.DifficultySnapshot
+		for _, v := range mined {
+			last = append(last, db.DifficultySnapshot{Algo: v.Algo, Height: v.Height, Difficulty: v.Difficulty, AdjustedDifficulty: v.AdjustedDifficulty})
+		}
+		data.AlgoGlance = newAlgoGlanceRows(recentStats.Algos, currentDiff, last)
+		return nil
+	})
+	if err == nil || st.Quarantined {
+		setCoverage(w, st)
 	}
-	mined, err := s.DB.CurrentDifficultyPerAlgo(r.Context())
 	if err != nil {
-		log.Printf("server: last mined: %v", err)
+		unavailable(w, r)
+		return
 	}
-	var last []db.DifficultySnapshot
-	for _, v := range mined {
-		last = append(last, db.DifficultySnapshot{Algo: v.Algo, Height: v.Height, Difficulty: v.Difficulty, AdjustedDifficulty: v.AdjustedDifficulty})
-	}
-	data.AlgoGlance = newAlgoGlanceRows(recentStats.Algos, currentDiff, last)
-	if s.Node == nil {
+	if !historical && s.Node == nil {
 		data.MempoolStatsError = "mempool stats unavailable: no base-node GRPC host configured"
-	} else {
+	} else if !historical {
 		ctx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
 		defer cancel()
 		stats, err := s.Node.GetMempoolStats(ctx)
@@ -509,8 +464,7 @@ func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// handleBlocksPartial serves the HTMX "load more" request: the next page of rows
-// strictly below ?before=<height>, rendered without the surrounding page layout.
+// blockPage is also used by clients of the legacy rows-only endpoint.
 type blockPage struct {
 	Rows []blockView
 	More bool
@@ -525,19 +479,30 @@ func paginate(rows []db.Block) blockPage {
 }
 
 func (s *Server) handleBlocksPartial(w http.ResponseWriter, r *http.Request) {
-	before, err := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
-	if err != nil {
-		http.Error(w, "invalid before parameter", http.StatusBadRequest)
+	before, q, err := blockCursor(r)
+	if err != nil || !q.Has("before") {
+		pageError(w, r, "invalid before parameter", http.StatusBadRequest)
 		return
 	}
-	blocks, err := s.DB.ListBlocks(r.Context(), before, PageSize+1)
+	// Do not let browsers with the old layout append a second snapshot
+	// to one that may now be stale or on a different branch.
+	w.Header().Add("Vary", "HX-Request")
+	if r.Header.Get("HX-Request") == "true" {
+		w.Header().Set("HX-Redirect", "/?before="+strconv.FormatInt(before, 10))
+		return
+	}
+	if s.DB == nil {
+		unavailable(w, r)
+		return
+	}
+	blocks, err := s.listedBlocks(r.Context(), requestState(r), before, PageSize+1)
 	if err != nil {
-		http.Error(w, "failed to load blocks", http.StatusInternalServerError)
+		unavailable(w, r)
 		log.Printf("server: list blocks partial: %v", err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.rowsTmpl.ExecuteTemplate(w, "rows", paginate(blocks)); err != nil {
+	if err := s.rowsTmpl.ExecuteTemplate(w, "partial", paginate(blocks)); err != nil {
 		log.Printf("server: render blocks partial: %v", err)
 	}
 }
@@ -602,49 +567,21 @@ func (v poolStatsView) LastPaymentDisplay() string {
 	return time.Unix(v.LastPayment, 0).UTC().Format("2006-01-02 15:04:05 UTC")
 }
 
-// handlePoolStats renders the pool-wide stats page via s.PoolStats (a
-// poolstats.PoolStatsProvider). If PoolStats is unconfigured (nil), or the fetch
-// fails, the page still renders with an inline error message rather than a 500 - a
-// pool-backend outage shouldn't be treated as a server error.
-func (s *Server) handlePoolStats(w http.ResponseWriter, r *http.Request) {
-	data := struct {
-		Stats   poolStatsView
-		Error   string
-		BaseURL string
-	}{BaseURL: s.PoolStatsBaseURL}
-
-	if s.PoolStats == nil {
-		data.Error = "pool stats provider not configured"
-	} else {
-		stats, err := s.PoolStats.GetStats(r.Context())
-		if err != nil {
-			log.Printf("server: get pool stats: %v", err)
-			data.Error = "unable to reach pool stats backend"
-		} else {
-			data.Stats = poolStatsView{stats}
-		}
-	}
-
-	if err := s.poolStatsTmpl.Execute(w, data); err != nil {
-		log.Printf("server: render pool stats: %v", err)
-	}
-}
-
 func (s *Server) handleBlockDetail(w http.ResponseWriter, r *http.Request) {
 	heightStr := r.PathValue("height")
 	height, err := strconv.ParseUint(heightStr, 10, 63)
 	if err != nil {
-		http.Error(w, "invalid block height", http.StatusBadRequest)
+		pageError(w, r, "invalid block height", http.StatusBadRequest)
 		return
 	}
-	detail, err := s.DB.BlockDetail(r.Context(), height)
+	detail, err := s.indexedDetail(r, height)
 	block := detail.Block
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			http.NotFound(w, r)
+			pageError(w, r, "No block was found at this height in the index.", http.StatusNotFound)
 			return
 		}
-		http.Error(w, "failed to load block", http.StatusInternalServerError)
+		unavailable(w, r)
 		log.Printf("server: get block %d: %v", height, err)
 		return
 	}
@@ -656,11 +593,15 @@ func (s *Server) handleBlockDetail(w http.ResponseWriter, r *http.Request) {
 
 	kernels, outputs := detail.Kernels, detail.Outputs
 	data := struct {
+		State      db.ChainState
+		CanCheckTx bool
 		Block      blockView
 		PrevHeight *uint64
 		Kernels    []kernelView
 		Outputs    []outputView
 	}{
+		State:      requestState(r),
+		CanCheckTx: s.Search != nil && s.Search.Node != nil,
 		Block:      blockView{block},
 		PrevHeight: prevHeight,
 		Kernels:    toKernelViews(kernels),
@@ -703,16 +644,17 @@ func toKernelViews(kernels []db.Kernel) []kernelView {
 	return out
 }
 
-// outputType names, matching tari_generated.OutputType's four known values by their
-// raw wire id. Kept as a small local table (rather than depending on tari_generated
-// just for this) since server already receives OutputType as a plain uint32 off
-// db.Output.
+// Raw IDs from Tari v6.3 transaction_components/output_type.rs. The
+// generated gRPC enum still stops at the deprecated code template ID.
 var outputTypeNames = map[uint32]string{
 	0: "STANDARD",
 	1: "COINBASE",
 	2: "BURN",
 	3: "VALIDATOR_NODE_REGISTRATION",
 	4: "CODE_TEMPLATE_REGISTRATION",
+	5: "SIDECHAIN_CHECKPOINT",
+	6: "SIDECHAIN_PROOF",
+	7: "VALIDATOR_NODE_EXIT",
 }
 
 // outputView adapts db.Output for template rendering (output type as a human string,
@@ -799,102 +741,4 @@ func sanitizePrintable(b []byte) string {
 		}
 		return -1
 	}, string(b))
-}
-
-// handleSearch serves GET /search?q=<value>: resolves q via internal/txsearch (indexed
-// DB lookup first, live GRPC fallback second - see that package's doc comment) and
-// renders either a "found" result linking to the matching block, or a clear
-// "not found" state. A missing/blank q renders the bare search form.
-func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
-	query := strings.TrimSpace(r.URL.Query().Get("q"))
-
-	data := struct {
-		Query                                          string
-		Searched                                       bool
-		Unavailable                                    bool
-		Result                                         txsearch.Result
-		CanLink, CreationKnown, IndexedOnly, SpendLink bool
-		Observed                                       string
-		Error                                          string
-	}{Query: query}
-
-	if query != "" {
-		data.Searched = true
-		switch {
-		case s.Search == nil:
-			data.Unavailable = true
-		case !txsearch.ValidQuery(query):
-			data.Error = "Enter a 64 or 128 character hexadecimal value."
-		default:
-			data.IndexedOnly = s.Search.Node == nil
-			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			defer cancel()
-			result, err := s.Search.Search(ctx, query)
-			data.Observed = time.Now().UTC().Format(time.RFC3339)
-			switch {
-			case errors.Is(err, txsearch.ErrAmbiguous), errors.Is(err, pgx.ErrTooManyRows):
-				data.Error = "Multiple results found. Use a more specific identifier."
-			case err != nil:
-				data.Error = "Search incomplete. A lookup failed. Please try again later."
-			default:
-				data.Result = result
-				data.CreationKnown = result.Source == txsearch.SourceIndexed || result.BlockHash != ""
-				matches := func(height uint64, hash string) bool {
-					if s.DB == nil || hash == "" || height > math.MaxInt64 {
-						return false
-					}
-					b, err := s.DB.GetBlock(r.Context(), height)
-					return err == nil && b.Hash == hash
-				}
-				data.CanLink = result.Source == txsearch.SourceIndexed || matches(result.BlockHeight, result.BlockHash)
-				if ref := result.PaymentReference; ref != nil && ref.GetIsSpent() {
-					data.SpendLink = matches(ref.GetSpentHeight(), fmt.Sprintf("%x", ref.GetSpentBlockHash()))
-				}
-			}
-		}
-	}
-
-	if err := s.searchTmpl.Execute(w, data); err != nil {
-		log.Printf("server: render search: %v", err)
-	}
-}
-
-// handleTxState serves GET /tx-state?excess_sig=<hex>: a live (never DB-backed) check
-// of a kernel's mempool/mined/unknown status via the base node's TransactionState RPC.
-// excess_sig must be the full 128-hex-char (public_nonce+signature) form - see
-// internal/txsearch's doc comment on why that's the only unambiguous shape for this
-// RPC.
-func (s *Server) handleTxState(w http.ResponseWriter, r *http.Request) {
-	excessSig := strings.TrimSpace(r.URL.Query().Get("excess_sig"))
-
-	data := struct {
-		ExcessSig   string
-		Checked     bool
-		Unavailable bool
-		Result      txsearch.TransactionStateResult
-		Observed    string
-		Error       string
-	}{ExcessSig: excessSig}
-
-	if excessSig != "" {
-		data.Checked = true
-		if s.Search == nil || s.Search.Node == nil {
-			data.Unavailable = true
-		} else {
-			result, err := s.Search.CheckTransactionState(r.Context(), excessSig)
-			data.Observed = time.Now().UTC().Format(time.RFC3339)
-			if err != nil {
-				data.Error = "Transaction state unavailable. Please try again later."
-				if !txsearch.ValidQuery(excessSig) || len(strings.TrimPrefix(strings.TrimPrefix(excessSig, "0x"), "0X")) != 128 {
-					data.Error = "Enter the full 128 character hexadecimal signature."
-				}
-			} else {
-				data.Result = result
-			}
-		}
-	}
-
-	if err := s.txStateTmpl.Execute(w, data); err != nil {
-		log.Printf("server: render tx-state: %v", err)
-	}
 }

@@ -2,11 +2,13 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"html/template"
 	"log"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -48,12 +50,13 @@ func newMempoolStatsView(stats *tari_generated.MempoolStatsResponse) mempoolStat
 // formatMicroMinotari helper block_detail.html's kernel table uses), and raw
 // input/output/kernel counts.
 type mempoolTxView struct {
-	ExcessSigHex   string
-	ExcessSigShort string
-	FeeXTM         string
-	InputCount     int
-	OutputCount    int
-	KernelCount    int
+	ExcessSigHex     string
+	ExcessSigShort   string
+	FeeXTM           string
+	FeeMicroMinotari *uint64
+	InputCount       int
+	OutputCount      int
+	KernelCount      int
 }
 
 // toMempoolTxViews adapts a GetMempoolTransactions result for mempool.html's pending-
@@ -65,94 +68,91 @@ func toMempoolTxViews(txs []*tari_generated.Transaction) []mempoolTxView {
 		kernels := body.GetKernels()
 
 		var totalFee uint64
-		var overflow bool
+		feeKnown := len(kernels) > 0
 		var excessSig string
 		for k, kernel := range kernels {
-			if ^uint64(0)-totalFee < kernel.GetFee() {
-				overflow = true
+			if kernel == nil || ^uint64(0)-totalFee < kernel.GetFee() {
+				feeKnown = false
+			} else {
+				totalFee += kernel.GetFee()
 			}
-			totalFee += kernel.GetFee()
 			if k == 0 {
-				if sig := kernel.GetExcessSig(); sig != nil {
+				if sig := kernel.GetExcessSig(); len(sig.GetPublicNonce()) == 32 && len(sig.GetSignature()) == 32 {
 					excessSig = fmt.Sprintf("%x%x", sig.GetPublicNonce(), sig.GetSignature())
 				}
 			}
 		}
 
-		fee := formatMicroMinotari(totalFee)
-		if overflow {
-			fee = "n/a"
+		var amount *uint64
+		fee := "n/a"
+		if feeKnown {
+			amount = &totalFee
+			fee = formatMicroMinotari(totalFee)
 		}
 		out[i] = mempoolTxView{
-			ExcessSigHex:   excessSig,
-			ExcessSigShort: truncateHex(excessSig),
-			FeeXTM:         fee,
-			InputCount:     len(body.GetInputs()),
-			OutputCount:    len(body.GetOutputs()),
-			KernelCount:    len(kernels),
+			ExcessSigHex:     excessSig,
+			ExcessSigShort:   truncateHex(excessSig),
+			FeeXTM:           fee,
+			FeeMicroMinotari: amount,
+			InputCount:       len(body.GetInputs()),
+			OutputCount:      len(body.GetOutputs()),
+			KernelCount:      len(kernels),
 		}
 	}
 	return out
 }
 
-// mempoolPageData is the template data shape for mempool.html. The tx-list and stats
-// sections are independent: TxError/StatsError are set (with the corresponding data
-// field left zero) whenever that section's own live GRPC call failed, so one section
-// erroring never blanks out the other - see handleMempool's doc comment for why (some
-// real base nodes expose GetMempoolStats but reject GetMempoolTransactions with
-// PermissionDenied, or vice versa). TxUnavailable/StatsUnavailable are set instead of
-// *Error specifically when s.Node is nil (no base-node host configured at all),
-// matching /search and /tx-state's existing Unavailable/Error distinction in
-// server.go (handleSearch/handleTxState).
+// Each section records its own successful completion time. A successful
+// empty stream and a failed stream are distinct observations.
 type mempoolPageData struct {
-	TxUnavailable bool
-	TxCount       int
-	Txs           []mempoolTxView
-	TxError       string
-
+	TxUnavailable    bool
+	TxCount          int
+	Txs              []mempoolTxView
+	TxError          string
+	TxObserved       *time.Time
 	StatsUnavailable bool
 	Stats            *mempoolStatsView
 	StatsError       string
+	StatsObserved    *time.Time
 }
 
-// handleMempool serves GET /mempool: the live pending-transaction list
-// (GetMempoolTransactions) and live aggregate stats (GetMempoolStats), both fetched
-// fresh per request - see internal/nodeclient.Client's doc comments on why neither is
-// ever answered from the Postgres index (mempool contents are inherently transient).
-//
-// s.Node == nil (no base-node GRPC host configured) degrades both sections to an
-// "unavailable" message rather than a 500, matching /search and /tx-state's existing
-// nil-Search convention. When s.Node is configured, the two live calls are still
-// independent of each other: GetMempoolTransactions is verified (against the real
-// node-pool.tari.jagtech.io:18102) to return PermissionDenied on at least one real
-// base node while GetMempoolStats works fine there, so a failure in either call only
-// blanks its own section (with an inline error) rather than failing the whole page.
-func (s *Server) handleMempool(w http.ResponseWriter, r *http.Request) {
-	data := mempoolPageData{}
-
+func (s *Server) mempool(ctx context.Context) mempoolPageData {
 	if s.Node == nil {
-		data.TxUnavailable = true
-		data.StatsUnavailable = true
-	} else {
-		txs, err := s.Node.GetMempoolTransactions(r.Context())
+		return mempoolPageData{TxUnavailable: true, StatsUnavailable: true}
+	}
+	ctx, cancel := context.WithTimeout(ctx, liveTimeout)
+	defer cancel()
+	var data mempoolPageData
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		txs, err := s.Node.GetMempoolTransactions(ctx)
 		if err != nil {
 			log.Printf("server: mempool transactions: %v", err)
 			data.TxError = "unable to load pending transactions from the base node"
-		} else {
-			data.TxCount = len(txs)
-			data.Txs = toMempoolTxViews(txs)
+			return
 		}
-
-		stats, err := s.Node.GetMempoolStats(r.Context())
-		if err != nil {
-			log.Printf("server: mempool stats: %v", err)
-			data.StatsError = "unable to load mempool stats from the base node"
-		} else {
-			v := newMempoolStatsView(stats)
-			data.Stats = &v
-		}
+		now := time.Now().UTC()
+		data.TxObserved = &now
+		data.TxCount = len(txs)
+		data.Txs = toMempoolTxViews(txs)
+	}()
+	stats, err := s.Node.GetMempoolStats(ctx)
+	if err != nil {
+		log.Printf("server: mempool stats: %v", err)
+		data.StatsError = "unable to load mempool stats from the base node"
+	} else {
+		now := time.Now().UTC()
+		data.StatsObserved = &now
+		v := newMempoolStatsView(stats)
+		data.Stats = &v
 	}
+	<-done
+	return data
+}
 
+func (s *Server) handleMempool(w http.ResponseWriter, r *http.Request) {
+	data := s.mempool(r.Context())
 	if err := s.mempoolTmpl.Execute(w, data); err != nil {
 		log.Printf("server: render mempool: %v", err)
 	}
@@ -164,6 +164,10 @@ const (
 )
 
 type mempoolHistoryParams struct{ From, To time.Time }
+
+// time.Parse alone accepts extra fractional digits and can silently
+// truncate them before PostgreSQL sees the requested bound.
+var historyTimestamp = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
 
 // A single explicit bound requests a short window adjacent to that bound.
 // PostgreSQL stores timestamp precision to the microsecond.
@@ -180,8 +184,9 @@ func parseMempoolHistoryParams(r *http.Request, now time.Time) (mempoolHistoryPa
 		if !q.Has(v.name) {
 			continue
 		}
-		t, err := time.Parse(time.RFC3339Nano, q.Get(v.name))
-		if err != nil || len(q[v.name]) != 1 || t.Year() < 1 || t.Year() > 9999 || t.Nanosecond()%1000 != 0 {
+		text := q.Get(v.name)
+		t, err := time.Parse(time.RFC3339Nano, text)
+		if err != nil || len(q[v.name]) != 1 || !historyTimestamp.MatchString(text) || t.Year() < 1 {
 			return p, fmt.Errorf("use one RFC3339 timestamp with up to six fractional digits for %s", v.name)
 		}
 		*v.value = t.UTC()
@@ -221,20 +226,31 @@ func mempoolSnapshotPoints(rows []db.MempoolSnapshot) []chartrender.Point {
 	return points
 }
 
-func (s *Server) handleMempoolHistory(w http.ResponseWriter, r *http.Request) {
+func (s *Server) mempoolHistory(r *http.Request) (mempoolHistoryParams, []db.MempoolSnapshot, int, error) {
 	p, err := parseMempoolHistoryParams(r, time.Now())
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		return p, nil, http.StatusBadRequest, err
 	}
-	rows, err := s.DB.ListMempoolSnapshotsLimited(r.Context(), &p.From, &p.To, chartrender.MaxPoints+1)
+	if s.DB == nil {
+		return p, nil, http.StatusServiceUnavailable, fmt.Errorf("mempool history unavailable")
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), liveTimeout)
+	defer cancel()
+	rows, err := s.DB.ListMempoolSnapshotsLimited(ctx, &p.From, &p.To, chartrender.MaxPoints+1)
 	if err != nil {
 		log.Printf("server: mempool history: %v", err)
-		http.Error(w, "Unable to load mempool history", http.StatusInternalServerError)
-		return
+		return p, nil, http.StatusServiceUnavailable, fmt.Errorf("mempool history unavailable")
 	}
 	if len(rows) > chartrender.MaxPoints {
-		http.Error(w, fmt.Sprintf("Select a narrower interval with at most %d snapshots", chartrender.MaxPoints), http.StatusBadRequest)
+		return p, nil, http.StatusBadRequest, fmt.Errorf("select a narrower interval with at most %d snapshots", chartrender.MaxPoints)
+	}
+	return p, rows, http.StatusOK, nil
+}
+
+func (s *Server) handleMempoolHistory(w http.ResponseWriter, r *http.Request) {
+	p, rows, code, err := s.mempoolHistory(r)
+	if err != nil {
+		pageError(w, r, err.Error(), code)
 		return
 	}
 	from, to := p.From.Format(time.RFC3339Nano), p.To.Format(time.RFC3339Nano)
@@ -246,7 +262,7 @@ func (s *Server) handleMempoolHistory(w http.ResponseWriter, r *http.Request) {
 	chart, err := chartrender.LinePanelChart(points, mempoolHistorySeriesOrder, "Mempool history · "+from+" — "+to, "Observation time (UTC)", format)
 	if err != nil {
 		log.Printf("server: render mempool: %v", err)
-		http.Error(w, "Unable to render mempool history", http.StatusInternalServerError)
+		pageError(w, r, "Unable to render mempool history", http.StatusInternalServerError)
 		return
 	}
 	if strings.HasSuffix(r.URL.Path, ".png") {

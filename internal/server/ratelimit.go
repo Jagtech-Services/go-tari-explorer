@@ -1,18 +1,5 @@
-// IP-based rate limiting for the two routes that trigger a live GRPC call out to the
-// operator's own configured Tari base node per request: /search and /tx-state (see
-// internal/txsearch and internal/nodeclient - grep confirms these are the only two
-// routes in internal/server that reach either package). Every other route
-// (blocks-list, block detail, pool-stats, all /analysis/* pages and their .png
-// companions) is a Postgres-only read and doesn't have this exposure, so this
-// middleware is deliberately wired into just these two routes in Handler(), not the
-// whole mux.
-//
-// Approach: golang.org/x/time/rate's token-bucket Limiter, one per client IP, kept in
-// an in-memory map guarded by a mutex. golang.org/x/time/rate is the standard, tiny,
-// well-maintained token-bucket implementation for exactly this shape of problem - no
-// need to hand-roll one. A single global limiter was deliberately rejected: that would
-// let one abusive IP's traffic exhaust the shared budget and rate-limit every other
-// visitor too, which defeats the point on a public site.
+// HTML and JSON handlers that read live node data share one per-IP token
+// bucket. The concrete routes are registered in Handler and registerLiveAPI.
 package server
 
 import (
@@ -25,12 +12,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
-// Defaults for the per-IP token bucket applied to /search and /tx-state: 1 request/sec
-// sustained, with a burst of 5 (so a user can legitimately fire off a handful of quick
-// lookups - e.g. retrying a search after fixing a typo - without immediately hitting
-// the limit) before being throttled back down to the sustained rate. These two routes
-// are the only ones that reach out to the operator's own base node per request, so the
-// limit is sized around "a real human occasionally searching", not bulk/API traffic.
+// Allow a short burst of interactive lookups across all limited routes.
 const (
 	defaultRateLimitPerSecond = 1
 	defaultRateLimitBurst     = 5
@@ -167,7 +149,7 @@ func resolveClientIP(r *http.Request) string {
 }
 
 // rateLimitMiddleware wraps next with per-IP rate limiting, responding 429 with a
-// JSON API error or a short text message once an IP exceeds its token bucket.
+// JSON API error or a page error once an IP exceeds its token bucket.
 func (l *ipRateLimiter) rateLimitMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !l.allow(resolveClientIP(r)) {
@@ -176,9 +158,7 @@ func (l *ipRateLimiter) rateLimitMiddleware(next http.HandlerFunc) http.HandlerF
 				writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded")
 				return
 			}
-			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte("rate limit exceeded - please slow down and try again shortly\n"))
+			pageError(w, r, "Rate limit exceeded.", http.StatusTooManyRequests)
 			return
 		}
 		next(w, r)

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -115,23 +116,31 @@ func (p paymentLookup) SearchPaymentReferences(context.Context, []string) ([]*ta
 
 func TestSearchOutageAndPartialReferences(t *testing.T) {
 	d := openTestDB(t)
-	if err := d.UpsertBlock(context.Background(), db.Block{Height: 17, Hash: "ab", PowAlgo: "RXM"}); err != nil {
+	if err := publishFixture(context.Background(), d, db.Block{Height: 17, Hash: strings.Repeat("ab", 32), PowAlgo: "RXM"}); err != nil {
 		t.Fatal(err)
 	}
+	const key = "101f548c25fb661a08479e5a10d8a28b74064f376e7da303c748c5446abf7d80"
+	outputHash := bytes.Repeat([]byte{0xb0}, 32)
 	cases := []struct {
 		lookup paymentLookup
 		want   string
 	}{
 		{paymentLookup{err: fmt.Errorf("node down")}, "Search incomplete"},
-		{paymentLookup{ref: &tari.PaymentReferenceResponse{IsSpent: true, SpentHeight: 17, SpentBlockHash: []byte{0xab}}}, `href="/blocks/17"`},
-		{paymentLookup{ref: &tari.PaymentReferenceResponse{BlockHeight: 17, BlockHash: []byte{0xcc}}}, "outside verified local coverage"},
+		{paymentLookup{ref: &tari.PaymentReferenceResponse{
+			IsSpent: true, SpentHeight: 17, SpentBlockHash: bytes.Repeat([]byte{0xab}, 32),
+			SpentTimestamp: 1700000000, OutputHash: outputHash,
+		}}, "Search incomplete"},
+		{paymentLookup{ref: &tari.PaymentReferenceResponse{
+			PaymentReferenceHex: key, BlockHeight: 17, BlockHash: bytes.Repeat([]byte{0xcc}, 32),
+			OutputHash: outputHash, Commitment: bytes.Repeat([]byte{0x55}, 32), MinedTimestamp: 1700000000,
+		}}, "node and the index disagree"},
 	}
 	for _, tc := range cases {
 		s, err := New(d, nil, "", txsearch.New(d, tc.lookup), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		body := getRoute(t, s.Handler(), "/search?q="+strings.Repeat("ef", 32), 200).Body.String()
+		body := getRoute(t, s.Handler(), "/search?q="+key, 200).Body.String()
 		if strings.Contains(body, `href="/blocks/0"`) || !strings.Contains(body, tc.want) || strings.Contains(body, "No kernel, output") || tc.lookup.ref.GetBlockHeight() != 0 && strings.Contains(body, `href="/blocks/17"`) {
 			t.Fatalf("incorrect reference presentation, expected %q", tc.want)
 		}

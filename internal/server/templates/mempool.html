@@ -10,7 +10,7 @@
 <nav><a href="/mempool/history">Mempool History &raquo;</a></nav>
 
 <p>Stats and pending transactions come from separate node requests and may reflect different moments.</p>
-<h3>Stats</h3>
+<h3>Stats{{if .StatsObserved}} · {{.StatsObserved.Format "2006-01-02T15:04:05Z"}}{{end}}</h3>
 {{if .StatsUnavailable}}
 <p class="search-status search-unavailable">Mempool stats unavailable: no base-node GRPC host configured.</p>
 {{else if .StatsError}}
@@ -23,13 +23,14 @@
 </div>
 {{end}}
 
-<h3>Pending Transactions</h3>
+<h3>Pending Transactions{{if .TxObserved}} · {{.TxObserved.Format "2006-01-02T15:04:05Z"}}{{end}}</h3>
 {{if .TxUnavailable}}
 <p class="search-status search-unavailable">Pending transaction list unavailable: no base-node GRPC host configured.</p>
 {{else if .TxError}}
 <p class="search-status search-error">{{.TxError}}</p>
 {{else if .Txs}}
-<div style="overflow:auto" tabindex="0" role="region" aria-label="Pending transactions">
+{{template "table-hint"}}
+<div class="table-scroll" tabindex="0" role="region" aria-label="Pending transactions">
 <table>
     <caption>First kernel signature and total fee across all kernels</caption>
     <thead>

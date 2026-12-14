@@ -1,21 +1,27 @@
 {{define "title"}}Transaction search · Tari explorer{{end}}
 {{define "content"}}
 <h2>Search</h2>
+<p>Search checks mined blocks in the index and, when available, on a base node. It does not check pending transactions in the mempool.</p>
 <form action="/search" method="get" class="search-form">
-    <input type="text" aria-label="Transaction search" name="q" value="{{.Query}}" placeholder="kernel excess signature, UTXO commitment, or payment reference (hex)" size="60">
+    <label>Kernel excess signature, output commitment or payment reference (hex)<br>
+        <input type="text" name="q" value="{{.Query}}" size="60">
+    </label>
     <button type="submit">Search</button>
 </form>
 
 {{if .Searched}}
+    {{if not .Observed.IsZero}}{{template "coverage" .Index}}{{end}}
     {{if .Unavailable}}
     <p class="search-status search-unavailable">Search is not available: no base-node GRPC hosts are configured.</p>
     {{else if .Error}}
     <p class="search-status search-error">{{.Error}}</p>
     {{else if .Result.Found}}
     <div class="search-status search-found">
-        <p>Match found: <strong>{{.Result.Kind}}</strong> ({{.Result.Source}} lookup at {{.Observed}})</p>
-        <table>
-            <tr><th>Block Height</th><td>{{if .CanLink}}<a href="/blocks/{{.Result.BlockHeight}}">{{.Result.BlockHeight}}</a>{{else if .CreationKnown}}{{.Result.BlockHeight}} (live result, outside verified local coverage){{else}}Creation unknown{{end}}</td></tr>
+        {{if .Result.Partial}}<p>One lookup failed. This result may be incomplete.</p>{{end}}
+        {{if or .BlockConflict .SpendConflict}}<p role="alert">The live node and the index disagree. Wait for both to synchronize before relying on this result.</p>{{end}}
+        <p>Match found: <strong>{{.Result.Kind}}</strong> ({{.Result.Source}} lookup at {{.Observed.Format "2006-01-02T15:04:05Z"}})</p>
+        <table class="metadata" aria-label="Search result">
+            <tr><th>Block Height</th><td>{{if .CanLink}}<a href="/blocks/{{.Result.BlockHeight}}">{{.Result.BlockHeight}}</a>{{else if .BlockConflict}}{{.Result.BlockHeight}} (the node and index report different blocks at this height){{else}}{{.Result.BlockHeight}} (live result, outside indexed coverage){{end}}</td></tr>
             {{if .Result.BlockHash}}<tr><th>Block Hash</th><td>{{.Result.BlockHash}}</td></tr>{{end}}
             {{if .Result.Kernel}}
             <tr><th>Kernel Index</th><td>{{.Result.Kernel.Index}}</td></tr>
@@ -27,18 +33,18 @@
             {{end}}
             {{if .Result.PaymentReference}}
             {{if .Result.PaymentReference.GetMinedTimestamp}}<tr><th>Mined timestamp (Unix seconds)</th><td>{{.Result.PaymentReference.GetMinedTimestamp}}</td></tr>{{end}}
-            {{if .Result.PaymentReference.GetIsSpent}}<tr><th>Spent at height</th><td>{{if .SpendLink}}<a href="/blocks/{{.Result.PaymentReference.GetSpentHeight}}">{{.Result.PaymentReference.GetSpentHeight}}</a>{{else if .Result.PaymentReference.GetSpentHeight}}{{.Result.PaymentReference.GetSpentHeight}} (live only){{else}}Unknown{{end}}</td></tr>{{end}}
+            {{if .Result.PaymentReference.GetIsSpent}}<tr><th>Spent at height</th><td>{{if .SpendLink}}<a href="/blocks/{{.Result.PaymentReference.GetSpentHeight}}">{{.Result.PaymentReference.GetSpentHeight}}</a>{{else if .SpendConflict}}{{.Result.PaymentReference.GetSpentHeight}} (the spending block differs from the index){{else}}{{.Result.PaymentReference.GetSpentHeight}} (live only){{end}}</td></tr>{{end}}
             <tr><th>Is Spent</th><td>{{.Result.PaymentReference.GetIsSpent}}</td></tr>
             {{end}}
         </table>
-        {{if .Result.Kernel}}
-        <p><a href="/tx-state?excess_sig={{printf "%x%x" .Result.Kernel.ExcessSigNonce .Result.Kernel.ExcessSigSignature}}">Check live transaction status &rarr;</a></p>
-        {{end}}
     </div>
     {{else if .IndexedOnly}}
     <p class="search-status">No match in the local index. Live lookup is unavailable.</p>
     {{else}}
-    <p class="search-status search-not-found">No kernel, output, or payment reference found for "{{.Query}}".</p>
+    <p class="search-status search-not-found">No match in the mined blocks checked.{{if .TxStateURL}} The transaction may still be pending.{{end}}</p>
+    {{end}}
+    {{if .TxStateURL}}
+    <p><a href="{{.TxStateURL}}">Check live transaction status &rarr;</a></p>
     {{end}}
 {{end}}
 {{end}}

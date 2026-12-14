@@ -24,6 +24,8 @@ tags:
   - name: analysis
   - name: tip-info
   - name: health
+  - name: transactions
+  - name: mempool
 
 paths:
   /api/blocks:
@@ -32,35 +34,34 @@ paths:
       tags: [blocks]
       summary: List recently indexed blocks
       description: >-
-        Same before-cursor + limit pagination shape as the HTML `/` and `/blocks/partial`
-        routes (`s.DB.ListBlocks`), collapsed into one JSON endpoint (no separate
-        "full page vs HTMX rows-only partial" split). Rows are ordered by height DESC
-        (most recent first).
+        Returns the requested page in descending height order from one index
+        snapshot. The exclusive cursor also works on the HTML block list.
+        A missing height inside the expected page makes that page unavailable.
       parameters:
         - name: before
           in: query
           required: false
           description: >-
-            Height cursor - returns rows with `height < before`. Defaults to the
-            maximum int64 value (i.e. the first/most-recent page) when omitted. A
-            value that fails to parse as an int64 is rejected with a 400.
+            Return rows with `height < before`. Omit this parameter for the newest
+            page. Repeated, empty or invalid values return HTTP 400.
           schema:
             type: integer
+            minimum: 0
             format: int64
         - name: limit
           in: query
           required: false
           description: >-
             Maximum number of rows to return. Defaults to 25 (PageSize) when omitted.
-            Values above 100 (MaxAPILimit) are silently clamped down to 100; a value
-            that is not a positive integer is rejected with a 400.
+            Values above 100 are clamped to 100. Repeated, empty and invalid
+            values return HTTP 400.
           schema:
             type: integer
             minimum: 1
             default: 25
       responses:
         "503":
-          description: Index unavailable.
+          description: Quarantined, unavailable or inconsistent index data.
           content:
             application/json:
               schema:
@@ -81,12 +82,6 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
-        "500":
-          description: Store/database failure.
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ApiError"
 
   /api/blocks/{height}:
     get:
@@ -94,8 +89,9 @@ paths:
       tags: [blocks]
       summary: Get one block plus its per-kernel/per-output breakdown
       description: >-
-        Mirrors the HTML `/blocks/{height}` route's three DB calls
-        (`s.DB.GetBlock`/`GetKernelsForBlock`/`GetOutputsForBlock`) exactly.
+        Returns the block, kernels and outputs from the same snapshot as
+        the coverage headers. Missing or inconsistent data inside the
+        advertised interval produces HTTP 503.
       parameters:
         - name: height
           in: path
@@ -107,7 +103,7 @@ paths:
             minimum: 0
       responses:
         "503":
-          description: Index unavailable.
+          description: Quarantined, unavailable or inconsistent index data.
           content:
             application/json:
               schema:
@@ -125,17 +121,82 @@ paths:
               schema:
                 $ref: "#/components/schemas/ApiError"
         "404":
-          description: No block exists at this height.
+          description: Height outside local coverage, including an empty index.
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
-        "500":
-          description: Store/database failure.
+
+  /api/pool-network:
+    get:
+      operationId: getPoolNetwork
+      tags: [pool-stats]
+      summary: Network tip reported by the external pool
+      description: >-
+        This report does not identify the explorer's canonical tip. The pool
+        supplies its own timestamp, difficulty, value and cache expiration.
+        Quantities are exact unsigned decimal strings. No parameters are accepted.
+      responses:
+        "200":
+          description: Unexpired pool network report.
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ApiError"
+                type: object
+                required: [source, network]
+                properties:
+                  source: {type: string, enum: [external_pool]}
+                  network: {$ref: "#/components/schemas/PoolNetwork"}
+        "400":
+          description: Unsupported parameter.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApiError"}
+        "503":
+          description: Pool disabled, busy, unavailable or returning invalid or expired data.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApiError"}
+  /api/pool-blocks:
+    get:
+      operationId: getPoolBlocks
+      tags: [pool-stats]
+      summary: Recent blocks reported by the external pool
+      description: >-
+        Returns at most one page of pool claims, sorted by descending time,
+        descending height and ascending hash. Time refers to the pool event and can
+        differ from the header timestamp. Alternate blocks can share a height.
+        These claims have not been checked against the local chain. No miner or
+        finder information is included. Quantities are exact unsigned decimal strings.
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum number of claims from the current page.
+          schema: {type: integer, minimum: 1, maximum: 25, default: 25}
+      responses:
+        "200":
+          description: Valid recent page, possibly empty.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [source, blocks]
+                properties:
+                  source: {type: string, enum: [external_pool]}
+                  blocks:
+                    type: array
+                    maxItems: 25
+                    items: {$ref: "#/components/schemas/PoolReportedBlock"}
+        "400":
+          description: Invalid limit, repeated key or unsupported parameter.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApiError"}
+        "503":
+          description: Pool disabled, busy, unavailable or returning invalid or stale data.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ApiError"}
 
   /api/pool-stats:
     get:
@@ -358,9 +419,10 @@ paths:
       tags: [analysis]
       summary: Height-bucketed average difficulty, per algo
       description: >-
-        Mirrors the HTML `/analysis/difficulty` view's `s.DB.DifficultyBucketAvg` call.
-        Per-algo fields are `null` (never coerced to `0.0`) for a bucket/algo
-        combination with zero blocks - see `DifficultyBucketRow`'s schema description.
+        Mean raw target difficulty for each algorithm. Use the `*_decimal`
+        strings to match the two-place means shown on the HTML page.
+        A bucket without a known target for an algorithm returns null
+        for both its numeric and decimal fields.
       parameters:
         - $ref: "#/components/parameters/BucketSize"
         - $ref: "#/components/parameters/From"
@@ -482,15 +544,142 @@ paths:
               schema:
                 $ref: "#/components/schemas/ApiError"
 
+  /api/search:
+    get:
+      operationId: searchTransaction
+      tags: [transactions]
+      summary: Find an indexed kernel or output, or search a base node
+      description: >-
+        Send one hexadecimal identifier. The index matches a 32-byte kernel
+        scalar or output commitment, or a complete 64-byte kernel signature.
+        After an index miss, a live node can check commitments and payment
+        references for 32-byte queries or kernels for full signatures.
+        A miss describes only the checked sources and indexed interval.
+        A live UTXO query can miss spent outputs. A cleanly closed stream
+        can be empty even if a node cannot supply historical data. Use
+        /api/tx-state separately to check a pending transaction.
+        X-Index-Status, X-Index-Start, X-Index-Height, X-Index-Hash and
+        X-Index-Revision describe local coverage when initialized.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: '^(0[xX])?([0-9A-Fa-f]{64}|[0-9A-Fa-f]{128})$'
+      responses:
+        "200":
+          description: A scoped match or miss. Check found, indexed_only and partial.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionSearch"
+        "400":
+          $ref: "#/components/responses/InvalidLookup"
+        "409":
+          description: Multiple matching records. Use a more specific identifier.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "429":
+          $ref: "#/components/responses/LiveRateLimit"
+        "503":
+          $ref: "#/components/responses/LookupUnavailable"
+
+  /api/tx-state:
+    get:
+      operationId: getTransactionState
+      tags: [transactions]
+      summary: Check the current node-reported state of a kernel
+      parameters:
+        - name: excess_sig
+          in: query
+          required: true
+          description: Full 32-byte public nonce followed by the 32-byte signature scalar.
+          schema:
+            type: string
+            pattern: '^(0[xX])?[0-9A-Fa-f]{128}$'
+      responses:
+        "200":
+          description: Successful live observation. UNKNOWN is a state returned by the node.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TransactionState"
+        "400":
+          $ref: "#/components/responses/InvalidLookup"
+        "429":
+          $ref: "#/components/responses/LiveRateLimit"
+        "503":
+          $ref: "#/components/responses/LookupUnavailable"
+
+  /api/mempool:
+    get:
+      operationId: getMempool
+      tags: [mempool]
+      summary: Fetch aggregate stats and pending transactions from the live node
+      description: >-
+        Both RPCs have independent outcomes and may observe different moments.
+        A transaction stream exceeding 1,000 entries or 16 MiB of serialized
+        transactions is unavailable. Never infer an empty mempool when
+        transactions_error is present.
+      responses:
+        "200":
+          description: At least one RPC succeeded. Check partial and section errors.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LiveMempool"
+        "429":
+          $ref: "#/components/responses/LiveRateLimit"
+        "503":
+          $ref: "#/components/responses/LookupUnavailable"
+
+  /api/mempool/history:
+    get:
+      operationId: listMempoolHistory
+      tags: [mempool]
+      summary: Read aggregate observations from the local mempool poller
+      description: >-
+        Inclusive UTC interval of at most 24 hours and 1,000 snapshots.
+        Both bounds accept RFC3339 timestamps with up to six fractional digits.
+        With no bounds the interval covers the latest 15 minutes. A single
+        bound selects 15 minutes after from or before to. An empty result
+        indicates no samples recorded for this interval. The poller skips
+        failed reads, counts above 2147483647 or weights above 9223372036854775807.
+        Only a successful observation can record an empty mempool.
+      parameters:
+        - name: from
+          in: query
+          description: Earliest included observation.
+          schema: {type: string, format: date-time}
+        - name: to
+          in: query
+          description: Latest included observation.
+          schema: {type: string, format: date-time}
+      responses:
+        "200":
+          description: Samples in ascending observation order, then insertion order for ties.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MempoolHistory"
+        "400":
+          $ref: "#/components/responses/InvalidLookup"
+        "429":
+          $ref: "#/components/responses/LiveRateLimit"
+        "503":
+          $ref: "#/components/responses/LookupUnavailable"
+
   /api/tip-info:
     get:
       operationId: getTipInfo
       tags: [tip-info]
       summary: Live base-node chain-tip snapshot
       description: >-
-        A real, live `s.Node.GetTipInfo(ctx)` GRPC call against the configured
-        base-node host(s) - unlike every other route in this namespace, this is not
-        Postgres-backed. `best_block_hash`/`accumulated_difficulty` are hex-encoded
+        Live tip metadata from a configured base node.
+        `best_block_hash`/`accumulated_difficulty` are hex-encoded
         (matching this repo's own hash-rendering convention elsewhere, e.g.
         `db.Block.Hash`/`PrevHash`), and `base_node_state` is the human enum name
         (e.g. `"LISTENING"`), not its raw wire int32.
@@ -590,9 +779,8 @@ paths:
       tags: [health]
       summary: Swagger UI page for this spec
       description: >-
-        A minimal static HTML page embedding Swagger UI via a CDN script tag (same
-        CDN-not-a-build-step convention this repo already uses for HTMX in
-        `templates/layout.html`), pointed at `/api/spec` as its spec URL.
+        A standalone HTML page embeds Swagger UI via a CDN script tag and
+        uses `/api/spec` as its spec URL.
       responses:
         "200":
           description: The Swagger UI HTML page.
@@ -602,6 +790,30 @@ paths:
                 type: string
 
 components:
+  responses:
+    InvalidLookup:
+      description: Missing, malformed, repeated or out-of-range parameter.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    LiveRateLimit:
+      description: Shared live and history lookup budget exhausted.
+      headers:
+        Retry-After:
+          description: Seconds before retrying.
+          schema: {type: integer, minimum: 1}
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+    LookupUnavailable:
+      description: A required source was unavailable or a lookup failed.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ApiError"
+
   parameters:
     BucketSize:
       name: bucket_size
@@ -620,10 +832,176 @@ components:
       schema: {type: integer, minimum: 0, maximum: 9007199254740991}
 
   schemas:
+    TransactionSearch:
+      type: object
+      required: [query, found, indexed_only, partial, observed_at, index_status]
+      properties:
+        query: {type: string}
+        found: {type: boolean}
+        indexed_only:
+          type: boolean
+          description: No live fallback configured. Payment references require a node.
+        partial:
+          type: boolean
+          description: One live lookup produced a hit while the other lookup failed.
+        observed_at:
+          type: string
+          format: date-time
+          description: UTC lookup completion time. Index verification is recorded independently.
+        index_status:
+          type: string
+          enum: [verified, empty, syncing, stale]
+        index_verified_at: {type: string, format: date-time}
+        kind:
+          type: string
+          enum: [kernel, output, payment_reference]
+        source:
+          type: string
+          enum: [indexed, live]
+        block_height:
+          type: integer
+          minimum: 0
+          description: Creation height for a successful lookup.
+        block_height_exact: {type: string, pattern: '^[0-9]+$'}
+        block_hash:
+          type: string
+          description: Hexadecimal creation hash when supplied by a live node.
+        block_conflict:
+          type: boolean
+          description: Present and true when the live creation hash differs from the indexed hash at that height. The response omits block_url in this case.
+        block_url:
+          type: string
+          description: Local API path for an indexed match or a live match with equal indexed hash.
+        tx_state_url:
+          type: string
+          description: >-
+            Search checks mined and indexed records only. It does not check pending
+            transactions. When a live node and full kernel signature are available,
+            follow this path to check the transaction state separately, even if
+            found is false.
+        kernel:
+          $ref: "#/components/schemas/Kernel"
+        output:
+          $ref: "#/components/schemas/Output"
+        payment_reference:
+          $ref: "#/components/schemas/PaymentReference"
+
+    PaymentReference:
+      type: object
+      description: >-
+        Node-reported creation and spend data. Hashes and commitments are
+        hexadecimal. The creation block hash and output hash must reproduce
+        the queried payment reference. A spend alone cannot establish a match.
+        Timestamps are Unix seconds.
+      required: [is_spent, commitment, output_hash, min_value_promise, min_value_promise_exact, mined_timestamp, mined_timestamp_exact]
+      properties:
+        commitment: {type: string}
+        output_hash: {type: string}
+        min_value_promise:
+          type: integer
+          minimum: 0
+          description: Minimum value promise in MicroMinotari.
+        min_value_promise_exact: {type: string, pattern: '^[0-9]+$'}
+        mined_timestamp: {type: integer, minimum: 1}
+        mined_timestamp_exact: {type: string, pattern: '^[0-9]+$'}
+        is_spent: {type: boolean}
+        spent_height: {type: integer, minimum: 0}
+        spent_height_exact: {type: string, pattern: '^[0-9]+$'}
+        spent_block_hash: {type: string}
+        spent_block_conflict:
+          type: boolean
+          description: Present and true when the live spending block differs from the indexed block at that height. The response omits spent_block_url in this case.
+        spent_block_url:
+          type: string
+          description: Local API path only when the spend block hash matches the index.
+        spent_timestamp: {type: integer, minimum: 1}
+        spent_timestamp_exact: {type: string, pattern: '^[0-9]+$'}
+
+    TransactionState:
+      type: object
+      required: [excess_sig, state, observed_at]
+      properties:
+        excess_sig: {type: string}
+        state:
+          type: string
+          enum: [MEMPOOL, MINED, UNKNOWN, NOT_STORED]
+        observed_at: {type: string, format: date-time}
+
+    LiveMempool:
+      type: object
+      required: [partial, transactions]
+      properties:
+        partial:
+          type: boolean
+          description: True when only stats or only pending transactions were available.
+        stats:
+          $ref: "#/components/schemas/MempoolStats"
+        stats_observed_at: {type: string, format: date-time}
+        stats_error: {type: string}
+        transactions:
+          type: array
+          maxItems: 1000
+          description: Empty when no transactions were observed or transactions_error is present.
+          items:
+            $ref: "#/components/schemas/PendingTransaction"
+        transactions_observed_at: {type: string, format: date-time}
+        transactions_error: {type: string}
+
+    MempoolStats:
+      type: object
+      required: [unconfirmed_txs, unconfirmed_txs_exact, reorg_txs, reorg_txs_exact, unconfirmed_weight, unconfirmed_weight_exact]
+      properties:
+        unconfirmed_txs: {type: integer, minimum: 0}
+        unconfirmed_txs_exact: {type: string, pattern: '^[0-9]+$'}
+        reorg_txs: {type: integer, minimum: 0}
+        reorg_txs_exact: {type: string, pattern: '^[0-9]+$'}
+        unconfirmed_weight: {type: integer, minimum: 0}
+        unconfirmed_weight_exact: {type: string, pattern: '^[0-9]+$'}
+
+    PendingTransaction:
+      type: object
+      required: [fee_micro_minotari, fee_micro_minotari_exact, input_count, output_count, kernel_count]
+      properties:
+        excess_sig:
+          type: string
+          pattern: '^[0-9a-f]{128}$'
+          description: First kernel public nonce and signature if both are present and correctly sized.
+        fee_micro_minotari:
+          type: integer
+          minimum: 0
+          nullable: true
+          description: Sum across all kernels. Null if unknown or larger than uint64.
+        fee_micro_minotari_exact: {type: string, nullable: true, pattern: '^[0-9]+$'}
+        input_count: {type: integer, minimum: 0}
+        output_count: {type: integer, minimum: 0}
+        kernel_count: {type: integer, minimum: 0}
+
+    MempoolHistory:
+      type: object
+      required: [from, to, snapshots]
+      properties:
+        from: {type: string, format: date-time}
+        to: {type: string, format: date-time}
+        snapshots:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/MempoolSnapshot"
+
+    MempoolSnapshot:
+      type: object
+      required: [snapshot_time, unconfirmed_txs, reorg_txs, unconfirmed_weight, unconfirmed_weight_exact]
+      properties:
+        snapshot_time: {type: string, format: date-time}
+        unconfirmed_txs: {type: integer, minimum: 0}
+        reorg_txs: {type: integer, minimum: 0}
+        unconfirmed_weight: {type: integer, minimum: 0}
+        unconfirmed_weight_exact: {type: string, pattern: '^[0-9]+$'}
+
     ApiError:
       type: object
       description: >-
-        Shared error-response shape for ordinary 400/404/429/500/503
+        Shared error-response shape for ordinary 400/404/409/429/500/503
         responses - this repo returns valid JSON even on error, never a plain-text
         body (unlike the HTML routes' `http.Error`).
       required: [error]
@@ -855,7 +1233,7 @@ components:
     Output:
       type: object
       description: >-
-        Mirrors `db.Output` exactly - one row per TransactionOutput found in a
+        One row per TransactionOutput found in a
         block's body. `[]byte` fields marshal as base64 strings (same raw-struct
         convention as Kernel above).
       required:
@@ -867,6 +1245,13 @@ components:
         - coinbase_extra
         - commitment
       properties:
+        instance_suffix:
+          type: string
+          pattern: "^([0-9a-f]{2}){1,8}$"
+          description: >-
+            Up to eight bytes after the first NUL of a coinbase output's
+            extra, shown in lowercase hexadecimal. Omitted when no suffix
+            is present. This is display metadata and cannot identify a miner.
         maturity_exact:
           type: string
           pattern: "^[0-9]+$"
@@ -923,6 +1308,30 @@ components:
           items:
             $ref: "#/components/schemas/Output"
           description: Never null, even when empty - marshals as `[]`.
+
+    PoolNetwork:
+      type: object
+      required: [height, hash, difficulty, value_micro_minotari, timestamp, expires_at]
+      properties:
+        height: {type: string, pattern: "^[0-9]+$"}
+        hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+        difficulty: {type: string, pattern: "^[0-9]+$"}
+        value_micro_minotari: {type: string, pattern: "^[0-9]+$"}
+        timestamp: {type: string, format: date-time, description: Block time in UTC.}
+        expires_at: {type: string, format: date-time, description: Pool cache deadline in UTC.}
+    PoolReportedBlock:
+      type: object
+      required: [height, hash, difficulty, value_micro_minotari, timestamp, shares, pool_type, valid, unlocked]
+      properties:
+        height: {type: string, pattern: "^[0-9]+$"}
+        hash: {type: string, pattern: "^[0-9a-f]{64}$"}
+        difficulty: {type: string, pattern: "^[0-9]+$"}
+        value_micro_minotari: {type: string, pattern: "^[0-9]+$"}
+        timestamp: {type: string, format: date-time, description: Pool event time in UTC. This can differ from the block header.}
+        shares: {type: string, pattern: "^[0-9]+$"}
+        pool_type: {type: string, enum: [pplns, solo]}
+        valid: {type: boolean, description: Pool validity flag.}
+        unlocked: {type: boolean, description: Pool unlock flag.}
 
     PoolStats:
       type: object
@@ -1079,19 +1488,35 @@ components:
           format: int64
           minimum: 0
 
+    TargetMeanDecimal:
+      type: string
+      nullable: true
+      pattern: '^[0-9]+[.][0-9]{2}$'
+      example: "253943770609212496.33"
+      description: >-
+        Mean raw target difficulty rounded directly from the integer sum
+        and known target count to two decimal places. Exact ties round to
+        the nearest even last digit. Null if no known targets contributed.
+
     DifficultyBucketRow:
       type: object
       description: >-
-        Mirrors `db.DifficultyBucketRow` - for blocks in `[bucket_start, bucket_end]`,
-        the mean `difficulty` column value computed separately per pow_algo. Each of
-        rxm/rxt/c29/sha3x is `null` (never coerced to `0.0`) when that algo had zero
-        blocks in the bucket: `AVG()` over zero rows is SQL NULL, which means "no
-        data for this algo in this bucket" - semantically distinct from "the average
-        difficulty is exactly 0.0" (never a valid real value). RXM/RXT/C29/SHA3X
-        difficulties differ by orders of magnitude and are not meaningfully
-        comparable/summable across algos.
-      required: [bucket_start, bucket_end, rxm, rxt, c29, sha3x]
+        Mean raw target difficulty per algorithm over indexed blocks within
+        the requested range and the aligned bucket. Zero target placeholders
+        do not contribute. The numeric fields are binary64 approximations
+        for plotting. The decimal strings preserve all integer digits at
+        the displayed precision. Both forms are null when an algorithm has
+        no known target in the bucket. Difficulty scales differ by algorithm.
+      required: [bucket_start, bucket_end, rxm, rxt, c29, sha3x, rxm_decimal, rxt_decimal, c29_decimal, sha3x_decimal]
       properties:
+        rxm_decimal:
+          $ref: "#/components/schemas/TargetMeanDecimal"
+        rxt_decimal:
+          $ref: "#/components/schemas/TargetMeanDecimal"
+        c29_decimal:
+          $ref: "#/components/schemas/TargetMeanDecimal"
+        sha3x_decimal:
+          $ref: "#/components/schemas/TargetMeanDecimal"
         bucket_start:
           type: integer
           format: int64

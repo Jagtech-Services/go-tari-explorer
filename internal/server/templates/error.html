@@ -1,0 +1,7 @@
+{{define "title"}}{{.Title}} · Tari explorer{{end}}
+{{define "content"}}
+<h1>{{.Title}}</h1>
+<p role="alert">{{.Message}}</p>
+{{if eq .Status 429}}<p>Wait a moment, then try again.</p>{{end}}
+<p><a href="/">Browse recent blocks</a> · <a href="/search">Search transactions</a></p>
+{{end}}

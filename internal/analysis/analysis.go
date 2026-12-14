@@ -195,6 +195,12 @@ func Difficulty(ctx context.Context, database *db.DB, bucketSize, fromHeight, to
 	if err != nil {
 		return nil, nil, fmt.Errorf("analysis: difficulty: %w", err)
 	}
+	return DifficultyPoints(rows), AlgoOrder, nil
+}
+
+// DifficultyPoints projects one set of bucket rows into plot coordinates.
+// HTML also uses the original decimal values from those same rows.
+func DifficultyPoints(rows []db.DifficultyBucketRow) []chartrender.Point {
 	points := make([]chartrender.Point, len(rows))
 	for i, r := range rows {
 		series := map[string]float64{}
@@ -212,7 +218,7 @@ func Difficulty(ctx context.Context, database *db.DB, bucketSize, fromHeight, to
 		}
 		points[i] = chartrender.Point{X: float64(r.BucketStart), Series: series}
 	}
-	return points, AlgoOrder, nil
+	return points
 }
 
 // PoolAlgoBreakdown loads db.AlgoBucketCountsForPool for [fromHeight, toHeight], scoped

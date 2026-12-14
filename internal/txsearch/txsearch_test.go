@@ -254,7 +254,10 @@ func TestSearch_LiveKernelFallback_64Byte(t *testing.T) {
 	wantHash := hexBytes(32, 0x77)
 	fake.kernelBlocks[hex.EncodeToString(nonce)+hex.EncodeToString(sig)] = &tari_generated.HistoricalBlock{
 		Block: &tari_generated.Block{
-			Header: &tari_generated.BlockHeader{Height: 900, Hash: wantHash},
+			Header: testLiveHeader(900, wantHash),
+			Body: &tari_generated.AggregateBody{Kernels: []*tari_generated.TransactionKernel{
+				{}, {ExcessSig: &tari_generated.Signature{PublicNonce: nonce, Signature: sig}},
+			}},
 		},
 	}
 	client, cleanup := startFakeServer(t, fake)
@@ -281,7 +284,9 @@ func TestSearch_LiveUtxoFallback_32Byte(t *testing.T) {
 	fake := newFakeBaseNodeServer()
 	commitment := hexBytes(32, 0x88)
 	fake.utxoBlocks[hex.EncodeToString(commitment)] = &tari_generated.HistoricalBlock{
-		Block: &tari_generated.Block{Header: &tari_generated.BlockHeader{Height: 111, Hash: hexBytes(32, 0x44)}},
+		Block: &tari_generated.Block{Header: testLiveHeader(111, hexBytes(32, 0x44)),
+			Body: &tari_generated.AggregateBody{Outputs: []*tari_generated.TransactionOutput{{}, {Commitment: commitment}}},
+		},
 	}
 	client, cleanup := startFakeServer(t, fake)
 	defer cleanup()
@@ -298,12 +303,13 @@ func TestSearch_LiveUtxoFallback_32Byte(t *testing.T) {
 
 func TestSearch_LivePaymentReferenceFallback_32Byte(t *testing.T) {
 	fake := newFakeBaseNodeServer()
-	ref := hexBytes(32, 0x99)
-	refHex := hex.EncodeToString(ref)
+	refHex := paymentReference(hexBytes(32, 0xaa), hexBytes(32, 0xbb))
 	fake.paymentRefs[refHex] = &tari_generated.PaymentReferenceResponse{
+		PaymentReferenceHex: refHex, OutputHash: hexBytes(32, 0xbb), Commitment: hexBytes(32, 0x99),
 		BlockHeight: 222,
-		BlockHash:   hexBytes(8, 0xAA),
+		BlockHash:   hexBytes(32, 0xAA), MinedTimestamp: 1700000000,
 		IsSpent:     true,
+		SpentHeight: 223, SpentTimestamp: 1700000001, SpentBlockHash: hexBytes(32, 0xcc),
 	}
 	client, cleanup := startFakeServer(t, fake)
 	defer cleanup()
@@ -447,10 +453,59 @@ func TestLiveLookupErrorsAndAmbiguousResults(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("lost live error: %v", err)
 	}
-	if _, err := liveResult("q", KindOutput, []*tari_generated.HistoricalBlock{{}, {}}); !errors.Is(err, ErrAmbiguous) {
+	if _, err := liveResult("q", nil, KindOutput, []*tari_generated.HistoricalBlock{{}, {}}); !errors.Is(err, ErrAmbiguous) {
 		t.Fatal("selected an arbitrary block")
 	}
-	if _, err := liveResult("q", KindOutput, []*tari_generated.HistoricalBlock{{}}); err == nil {
+	if _, err := liveResult("q", nil, KindOutput, []*tari_generated.HistoricalBlock{{}}); err == nil {
 		t.Fatal("accepted a missing header")
+	}
+}
+
+type mixedLookup struct {
+	NodeSearcher
+	block  *tari_generated.HistoricalBlock
+	ref    *tari_generated.PaymentReferenceResponse
+	refErr error
+}
+
+func (m mixedLookup) SearchUtxos(context.Context, [][]byte) ([]*tari_generated.HistoricalBlock, error) {
+	if m.block == nil {
+		return nil, nil
+	}
+	return []*tari_generated.HistoricalBlock{m.block}, nil
+}
+
+func (m mixedLookup) SearchPaymentReferences(context.Context, []string) ([]*tari_generated.PaymentReferenceResponse, error) {
+	if m.ref == nil {
+		return nil, m.refErr
+	}
+	return []*tari_generated.PaymentReferenceResponse{m.ref}, m.refErr
+}
+
+func TestOverlappingLiveIdentifiers(t *testing.T) {
+	q := paymentReference(hexBytes(32, 12), hexBytes(32, 13))
+	raw, _ := hex.DecodeString(q)
+	node := mixedLookup{
+		block: &tari_generated.HistoricalBlock{Block: &tari_generated.Block{Header: testLiveHeader(0, hexBytes(32, 11)),
+			Body: &tari_generated.AggregateBody{Outputs: []*tari_generated.TransactionOutput{{Commitment: raw}}},
+		}},
+		ref: &tari_generated.PaymentReferenceResponse{PaymentReferenceHex: q, BlockHash: hexBytes(32, 12), OutputHash: hexBytes(32, 13), Commitment: raw, MinedTimestamp: 1700000000},
+	}
+	if _, err := New(nil, node).Search(t.Context(), q); !errors.Is(err, ErrAmbiguous) {
+		t.Fatal("selected one of two possible matches")
+	}
+	bad := node
+	bad.ref = &tari_generated.PaymentReferenceResponse{IsSpent: true}
+	if got, err := New(nil, bad).Search(t.Context(), q); err == nil || errors.Is(err, ErrAmbiguous) || got.Found {
+		t.Fatal("malformed evidence counted as a second match")
+	}
+	node.refErr = context.DeadlineExceeded
+	hit, err := New(nil, node).Search(t.Context(), q)
+	if err != nil || !hit.Found || hit.Kind != KindOutput || !hit.Partial {
+		t.Fatalf("positive but partial lookup: %+v %v", hit, err)
+	}
+	node.block = nil
+	if _, err := New(nil, node).Search(t.Context(), q); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("incomplete lookup treated as a miss")
 	}
 }
