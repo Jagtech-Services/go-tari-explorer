@@ -1,0 +1,291 @@
+rule_files: [explorer.rules.yml]
+evaluation_interval: 15s
+tests:
+  - name: Scrape outages and a wrong metrics path are detected independently
+    interval: 15s
+    input_series:
+      - series: 'up{job="tari-explorer", instance="down"}'
+        values: '0x4 1'
+      - series: 'explorer_ready{job="tari-explorer", instance="down"}'
+        values: '_ _ _ _ _ 1'
+      - series: 'up{job="tari-explorer", instance="wrong"}'
+        values: '1x5'
+      - series: 'explorer_ready{job="tari-explorer", instance="wrong"}'
+        values: '_ _ _ _ _ 1'
+    alert_rule_test:
+      - { eval_time: 45s, alertname: TariExplorerScrapeMissing, exp_alerts: [] }
+      - eval_time: 1m
+        alertname: TariExplorerScrapeMissing
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, instance: down, severity: critical }
+            exp_annotations: { summary: Explorer metrics are unavailable }
+          - exp_labels: { job: tari-explorer, instance: wrong, severity: critical }
+            exp_annotations: { summary: Explorer metrics are unavailable }
+      - { eval_time: 75s, alertname: TariExplorerScrapeMissing, exp_alerts: [] }
+
+  - name: Empty target set
+    interval: 15s
+    input_series: []
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TariExplorerScrapeMissing
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, severity: critical }
+            exp_annotations: { summary: Explorer metrics are unavailable }
+
+  - name: Quarantine alerts immediately even in bootstrap and clears on recovery
+    interval: 15s
+    input_series:
+      - series: 'explorer_quarantined{job="tari-explorer",bootstrap="true"}'
+        values: '0 1 0'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: TariExplorerQuarantined
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, bootstrap: "true", severity: critical }
+            exp_annotations: { summary: "Explorer quarantined, remove from service and preserve evidence" }
+      - { eval_time: 30s, alertname: TariExplorerQuarantined, exp_alerts: [] }
+
+  - name: Database check failures alert early and remain visible at the readiness deadline
+    interval: 15s
+    input_series:
+      - series: 'explorer_index_check_success{job="tari-explorer"}'
+        values: '0x8 1'
+      - series: 'explorer_ready{job="tari-explorer"}'
+        values: '0x8 1'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: TariExplorerIndexCheckFailed
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, severity: critical }
+            exp_annotations: { summary: "Check database access, schema and indexed tip consistency" }
+      - { eval_time: 105s, alertname: TariExplorerNotReady, exp_alerts: [] }
+      - eval_time: 2m
+        alertname: TariExplorerNotReady
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, severity: critical }
+            exp_annotations: { summary: Explorer remains outside readiness }
+      - { eval_time: 135s, alertname: TariExplorerNotReady, exp_alerts: [] }
+      - { eval_time: 135s, alertname: TariExplorerIndexCheckFailed, exp_alerts: [] }
+
+  - name: Missing verification only alerts on a published checkpoint outside bootstrap
+    interval: 15s
+    input_series:
+      - series: 'explorer_index_initialized{job="tari-explorer",network="a"}'
+        values: '1x9'
+      - series: 'explorer_verification_present{job="tari-explorer",network="a"}'
+        values: '0x8 1'
+      - series: 'explorer_ready{job="tari-explorer",network="a"}'
+        values: '0x8 1'
+      - series: 'explorer_index_initialized{job="tari-explorer",network="b"}'
+        values: '0x9'
+      - series: 'explorer_verification_present{job="tari-explorer",network="b"}'
+        values: '0x9'
+      - series: 'explorer_ready{job="tari-explorer",bootstrap="true"}'
+        values: '0x9'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TariExplorerVerificationMissing
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, network: a, severity: warning }
+            exp_annotations: { summary: Published checkpoint has no verification time }
+      - eval_time: 2m
+        alertname: TariExplorerNotReady
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, network: a, severity: critical }
+            exp_annotations: { summary: Explorer remains outside readiness }
+      - { eval_time: 135s, alertname: TariExplorerVerificationMissing, exp_alerts: [] }
+      - { eval_time: 135s, alertname: TariExplorerNotReady, exp_alerts: [] }
+
+  - name: Last verification ages past the threshold, recovers and detects future clocks
+    interval: 15s
+    input_series:
+      - series: 'explorer_last_verified_seconds{job="tari-explorer"}'
+        values: '0x6 105 200 200 150'
+    alert_rule_test:
+      - { eval_time: 75s, alertname: TariExplorerVerificationStale, exp_alerts: [] }
+      - eval_time: 90s
+        alertname: TariExplorerVerificationStale
+        exp_alerts: &stale
+          - exp_labels: { job: tari-explorer, severity: warning }
+            exp_annotations: { summary: Index verification is too old or clocks disagree }
+      - { eval_time: 105s, alertname: TariExplorerVerificationStale, exp_alerts: [] }
+      - { eval_time: 135s, alertname: TariExplorerVerificationStale, exp_alerts: *stale }
+      - { eval_time: 150s, alertname: TariExplorerVerificationStale, exp_alerts: [] }
+
+  - name: Optional pollers remain quiet on an index-only deployment
+    interval: 15s
+    input_series:
+      - series: 'explorer_poller_query_success{job="tari-explorer",poller="template"}'
+        values: '0x12'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",poller="mempool",algo="all"}'
+        values: '0x12'
+      - series: 'explorer_poller_last_sample_seconds{job="tari-explorer",poller="template",algo="RXT"}'
+        values: '0x12'
+    alert_rule_test:
+      - { eval_time: 3m, alertname: TariExplorerPollerQueryFailed, exp_alerts: [] }
+      - { eval_time: 3m, alertname: TariExplorerPollerSampleMissing, exp_alerts: [] }
+      - { eval_time: 3m, alertname: TariExplorerPollerSampleStale, exp_alerts: [] }
+
+  - name: Query failure differs from missing template and other algorithms stay healthy
+    interval: 15s
+    input_series:
+      - series: 'explorer_poller_query_success{job="tari-explorer",monitor_mempool="true",poller="mempool"}'
+        values: '0x4 1'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",monitor_templates="true",poller="template",algo="RXT"}'
+        values: '0x4 1'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",monitor_templates="true",poller="template",algo="C29"}'
+        values: '1x5'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: TariExplorerPollerQueryFailed
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, monitor_mempool: "true", poller: mempool, severity: warning }
+            exp_annotations: { summary: Cannot read mempool poller observations }
+      - eval_time: 1m
+        alertname: TariExplorerPollerSampleMissing
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, monitor_templates: "true", poller: template, algo: RXT, severity: warning }
+            exp_annotations: { summary: Missing template sample (RXT) }
+      - { eval_time: 75s, alertname: TariExplorerPollerQueryFailed, exp_alerts: [] }
+      - { eval_time: 75s, alertname: TariExplorerPollerSampleMissing, exp_alerts: [] }
+
+  - name: Freshness windows differ by feed and each recovers independently
+    interval: 15s
+    input_series:
+      - series: 'explorer_poller_last_sample_seconds{job="tari-explorer",monitor_mempool="true",poller="mempool",algo="all"}'
+        values: '0x9 150'
+      - series: 'explorer_poller_last_sample_seconds{job="tari-explorer",monitor_templates="true",poller="template",algo="C29"}'
+        values: '0x4 75+15x5'
+      - series: 'explorer_poller_last_sample_seconds{job="tari-explorer",monitor_templates="true",poller="template",algo="SHA3X"}'
+        values: '0+15x10'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TariExplorerPollerSampleStale
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, monitor_templates: "true", poller: template, algo: C29, severity: warning }
+            exp_annotations: { summary: Old or future template sample (C29) }
+      - { eval_time: 75s, alertname: TariExplorerPollerSampleStale, exp_alerts: [] }
+      - eval_time: 135s
+        alertname: TariExplorerPollerSampleStale
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, monitor_mempool: "true", poller: mempool, algo: all, severity: warning }
+            exp_annotations: { summary: Old or future mempool sample (all) }
+      - { eval_time: 150s, alertname: TariExplorerPollerSampleStale, exp_alerts: [] }
+
+  - name: Partial exporter omits enabled feeds on a reachable target and recovers
+    interval: 15s
+    input_series:
+      - series: 'up{job="tari-explorer",instance="partial",monitor_mempool="true",monitor_templates="true"}'
+        values: '1x5'
+      - series: 'explorer_ready{job="tari-explorer",instance="partial",monitor_mempool="true",monitor_templates="true"}'
+        values: '1x5'
+      - series: 'explorer_poller_query_success{job="tari-explorer",instance="partial",monitor_mempool="true",monitor_templates="true",poller="mempool"}'
+        values: '_ _ _ _ _ 1'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",instance="partial",monitor_mempool="true",monitor_templates="true",poller="mempool",algo="all"}'
+        values: '_ _ _ _ _ 1'
+      - series: 'explorer_poller_last_sample_seconds{job="tari-explorer",instance="partial",monitor_mempool="true",monitor_templates="true",poller="mempool",algo="all"}'
+        values: '_ _ _ _ _ 75'
+      - series: 'explorer_poller_query_success{job="tari-explorer",instance="partial",monitor_mempool="true",monitor_templates="true",poller="template"}'
+        values: '_ _ _ _ _ 0'
+    alert_rule_test:
+      - { eval_time: 45s, alertname: TariExplorerPollerMetricsMissing, exp_alerts: [] }
+      - eval_time: 1m
+        alertname: TariExplorerPollerMetricsMissing
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, instance: partial, monitor_mempool: "true", monitor_templates: "true", poller: mempool, severity: warning }
+            exp_annotations: { summary: Incomplete mempool metrics on a reachable explorer }
+          - exp_labels: { job: tari-explorer, instance: partial, monitor_mempool: "true", monitor_templates: "true", poller: template, severity: warning }
+            exp_annotations: { summary: Incomplete template metrics on a reachable explorer }
+      - { eval_time: 75s, alertname: TariExplorerPollerMetricsMissing, exp_alerts: [] }
+
+  - name: Detect a missing algorithm or timestamp after successful queries
+    interval: 15s
+    input_series:
+      - series: 'up{job="tari-explorer",instance="pool",monitor_mempool="true"}'
+        values: '1x5'
+      - series: 'explorer_ready{job="tari-explorer",instance="pool",monitor_mempool="true"}'
+        values: '1x5'
+      - series: 'explorer_poller_query_success{job="tari-explorer",instance="pool",monitor_mempool="true",poller="mempool"}'
+        values: '1x5'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",instance="pool",monitor_mempool="true",poller="mempool",algo="all"}'
+        values: '1x4 0'
+      - series: 'up{job="tari-explorer",instance="template",monitor_templates="true"}'
+        values: '1x5'
+      - series: 'explorer_ready{job="tari-explorer",instance="template",monitor_templates="true"}'
+        values: '0x5'
+      - series: 'explorer_poller_query_success{job="tari-explorer",instance="template",monitor_templates="true",poller="template"}'
+        values: '1x5'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",instance="template",monitor_templates="true",poller="template",algo="RXM"}'
+        values: '0x5'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",instance="template",monitor_templates="true",poller="template",algo="RXT"}'
+        values: '0x5'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",instance="template",monitor_templates="true",poller="template",algo="C29"}'
+        values: '0x5'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",instance="template",monitor_templates="true",poller="template",algo="SHA3X"}'
+        values: '_ _ _ _ _ 0'
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: TariExplorerPollerMetricsMissing
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, instance: pool, monitor_mempool: "true", poller: mempool, severity: warning }
+            exp_annotations: { summary: Incomplete mempool metrics on a reachable explorer }
+          - exp_labels: { job: tari-explorer, instance: template, monitor_templates: "true", poller: template, severity: warning }
+            exp_annotations: { summary: Incomplete template metrics on a reachable explorer }
+      - { eval_time: 75s, alertname: TariExplorerPollerMetricsMissing, exp_alerts: [] }
+
+  - name: Scrape failures, opt-outs and query failures have separate handling
+    interval: 15s
+    input_series:
+      - series: 'up{job="tari-explorer",instance="down",monitor_mempool="true"}'
+        values: '0x5'
+      - series: 'up{job="tari-explorer",instance="wrong",monitor_templates="true"}'
+        values: '1x5'
+      - series: 'up{job="tari-explorer",instance="index"}'
+        values: '1x5'
+      - series: 'explorer_ready{job="tari-explorer",instance="index"}'
+        values: '1x5'
+      - series: 'up{job="tari-explorer",instance="failed",monitor_templates="true"}'
+        values: '1x5'
+      - series: 'explorer_ready{job="tari-explorer",instance="failed",monitor_templates="true"}'
+        values: '1x5'
+      - series: 'explorer_poller_query_success{job="tari-explorer",instance="failed",monitor_templates="true",poller="template"}'
+        values: '0x5'
+    alert_rule_test:
+      - { eval_time: 1m, alertname: TariExplorerPollerMetricsMissing, exp_alerts: [] }
+
+  - name: A continuous outage can alternate between failed checks and missing data
+    interval: 15s
+    input_series:
+      - series: 'up{job="tari-explorer",instance="alternating",monitor_mempool="true",monitor_templates="true"}'
+        values: '1x9'
+      - series: 'explorer_ready{job="tari-explorer",instance="alternating",monitor_mempool="true",monitor_templates="true"}'
+        values: '0x8 1'
+      - series: 'explorer_index_check_success{job="tari-explorer",instance="alternating",monitor_mempool="true",monitor_templates="true"}'
+        values: '0 1 0 1 0 1 0 1 0 1'
+      - series: 'explorer_poller_query_success{job="tari-explorer",instance="alternating",monitor_mempool="true",monitor_templates="true",poller="mempool"}'
+        values: '0 1 0 1 0 1 0 1 0 1'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",instance="alternating",monitor_mempool="true",monitor_templates="true",poller="mempool",algo="all"}'
+        values: '_ 0 stale 0 stale 0 stale 0 stale 1'
+      - series: 'explorer_poller_last_sample_seconds{job="tari-explorer",instance="alternating",monitor_mempool="true",monitor_templates="true",poller="mempool",algo="all"}'
+        values: '_ _ _ _ _ _ _ _ _ 135'
+      - series: 'explorer_poller_query_success{job="tari-explorer",instance="alternating",monitor_mempool="true",monitor_templates="true",poller="template"}'
+        values: '1x9'
+      - series: 'explorer_poller_sample_present{job="tari-explorer",instance="alternating",monitor_mempool="true",monitor_templates="true",poller="template",algo="RXM"}'
+        values: '1x9'
+      - series: 'explorer_poller_last_sample_seconds{job="tari-explorer",instance="alternating",monitor_mempool="true",monitor_templates="true",poller="template",algo="RXM"}'
+        values: '0+15x9'
+    alert_rule_test:
+      - { eval_time: 105s, alertname: TariExplorerPollerUnavailable, exp_alerts: [] }
+      - eval_time: 2m
+        alertname: TariExplorerNotReady
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, instance: alternating, monitor_mempool: "true", monitor_templates: "true", severity: critical }
+            exp_annotations: { summary: Explorer remains outside readiness }
+      - eval_time: 2m
+        alertname: TariExplorerPollerUnavailable
+        exp_alerts:
+          - exp_labels: { job: tari-explorer, instance: alternating, monitor_mempool: "true", monitor_templates: "true", poller: mempool, severity: warning }
+            exp_annotations: { summary: No usable mempool sample for two minutes }
+      - { eval_time: 135s, alertname: TariExplorerNotReady, exp_alerts: [] }
+      - { eval_time: 135s, alertname: TariExplorerPollerUnavailable, exp_alerts: [] }
