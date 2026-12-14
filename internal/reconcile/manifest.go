@@ -34,15 +34,18 @@ func peerInfo(peer *nodeclient.Candidate) peerRecord {
 }
 
 type totals struct {
-	Blocks      uint64            `json:"blocks"`
-	Kernels     uint64            `json:"kernels"`
-	Outputs     uint64            `json:"outputs"`
-	Fees        string            `json:"fees_micro_minotari"`
-	Rewards     string            `json:"rewards_micro_minotari"`
-	Attributed  uint64            `json:"pool_attributed_blocks"`
-	Adjusted    uint64            `json:"adjusted_targets"`
-	ByAlgorithm map[string]uint64 `json:"blocks_by_algorithm"`
-	Digest      string            `json:"sha256"`
+	Blocks        uint64            `json:"blocks"`
+	Kernels       uint64            `json:"kernels"`
+	Outputs       uint64            `json:"outputs"`
+	PaymentBlocks uint64            `json:"payment_blocks"`
+	Receipts      uint64            `json:"payment_references"`
+	SpentOutputs  uint64            `json:"spent_outputs"`
+	Fees          string            `json:"fees_micro_minotari"`
+	Rewards       string            `json:"rewards_micro_minotari"`
+	Attributed    uint64            `json:"pool_attributed_blocks"`
+	Adjusted      uint64            `json:"adjusted_targets"`
+	ByAlgorithm   map[string]uint64 `json:"blocks_by_algorithm"`
+	Digest        string            `json:"sha256"`
 }
 
 type accumulator struct {
@@ -74,6 +77,11 @@ func (a *accumulator) add(b *db.IndexedBlock) ([]byte, error) {
 		a.Blocks++
 		a.Kernels += uint64(len(b.Kernels))
 		a.Outputs += uint64(len(b.Outputs))
+		if b.Payments != nil {
+			a.PaymentBlocks++
+			a.Receipts += uint64(len(b.Payments.Created))
+			a.SpentOutputs += uint64(len(b.Payments.Spent))
+		}
 		a.ByAlgorithm[b.Block.PowAlgo]++
 		if b.Block.PoolTag != nil {
 			a.Attributed++
@@ -135,6 +143,7 @@ func (m *manifest) compare(height uint64, index, archive *db.IndexedBlock) error
 		return nil
 	}
 	if index == nil || len(index.Kernels) < len(archive.Kernels) || len(index.Outputs) < len(archive.Outputs) ||
+		(archive.Payments != nil && index.Payments == nil) ||
 		index.Block.AchievedDifficulty == nil || height > 0 && (index.Block.AdjustedDifficulty == nil || index.Block.Difficulty == 0 || index.Block.RewardMicroMinotari == 0) {
 		m.incomplete = true
 	}
@@ -173,7 +182,19 @@ func changedFields(fields []string, path string, a, b any) []string {
 			if path != "" {
 				p = path + "." + k
 			}
-			fields = changedFields(fields, p, v, y[k])
+			if other, exists := y[k]; exists {
+				fields = changedFields(fields, p, v, other)
+			} else {
+				fields = append(fields, p)
+			}
+		}
+		for k := range y {
+			if _, ok := x[k]; !ok {
+				if path != "" {
+					k = path + "." + k
+				}
+				fields = append(fields, k)
+			}
 		}
 	case []any:
 		y, ok := b.([]any)

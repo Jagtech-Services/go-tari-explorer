@@ -4,7 +4,7 @@ BEGIN READ ONLY;
 SET LOCAL lock_timeout = '250ms';
 SET LOCAL statement_timeout = '5s';
 WITH wanted(relation) AS (
-    VALUES ('blocks'), ('kernels'), ('outputs'), ('block_kernels'),
+    VALUES ('blocks'), ('kernels'), ('outputs'), ('output_spends'), ('block_kernels'),
            ('chain_state'), ('difficulty_snapshots'),
            ('template_difficulty_snapshots'), ('mempool_snapshots'),
            ('schema_migrations')

@@ -15,6 +15,7 @@ import (
 	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/nodeclient"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/poolattr"
+	"github.com/Jagtech-Services/go-tari-explorer/internal/txhash"
 	tg "github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"golang.org/x/crypto/blake2b"
 )
@@ -290,6 +291,35 @@ func reference(network uint32, v nodeclient.VerifiedBlock, subsidy, previousKern
 	}
 	if label := poolattr.ResolveCoinbases(extras); label != "" {
 		row.Block.PoolTag = &label
+	}
+	// The archive-side projection uses the wire output hash checked
+	// independently against the header roots before comparison. Derive
+	// references from this header even if the optional RPC field is absent.
+	_, hasPayments := publicGenesis(network)
+	for _, o := range body.Outputs {
+		if len(o.PaymentReference) > 0 || len(o.Hash) > 0 {
+			hasPayments = true
+			break
+		}
+	}
+	if hasPayments {
+		payment := new(db.PaymentIndex)
+		for i, o := range body.Outputs {
+			if len(o.Hash) != 32 {
+				return nil, fmt.Errorf("missing output hash at index %d", i)
+			}
+			ref := hashPair(payRefTag, hash, [32]byte(o.Hash))
+			payment.Created = append(payment.Created, db.Receipt{OutputHash: o.Hash, Reference: ref[:], Minimum: o.MinimumValuePromise})
+		}
+		d := txhash.New(network)
+		for i, in := range body.Inputs {
+			spent, err := d.SpentOutput(in)
+			if err != nil {
+				return nil, fmt.Errorf("spent output %d: %w", i, err)
+			}
+			payment.Spent = append(payment.Spent, spent[:])
+		}
+		row.Payments = payment
 	}
 	return row, nil
 }

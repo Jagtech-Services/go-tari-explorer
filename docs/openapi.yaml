@@ -551,10 +551,11 @@ paths:
       summary: Find an indexed kernel or output, or search a base node
       description: >-
         Send one hexadecimal identifier. The index matches a 32-byte kernel
-        scalar or output commitment, or a complete 64-byte kernel signature.
+        scalar, output commitment or payment reference, or a complete 64-byte kernel signature.
         After an index miss, a live node can check commitments and payment
         references for 32-byte queries or kernels for full signatures.
         A miss describes only the checked sources and indexed interval.
+        Payment coverage can begin later than X-Index-Start. Check payment_index_start.
         A live UTXO query can miss spent outputs. A cleanly closed stream
         can be empty even if a node cannot supply historical data. Use
         /api/tx-state separately to check a pending transaction.
@@ -840,7 +841,7 @@ components:
         found: {type: boolean}
         indexed_only:
           type: boolean
-          description: No live fallback configured. Payment references require a node.
+          description: No live fallback configured. Only indexed records are available.
         partial:
           type: boolean
           description: One live lookup produced a hit while the other lookup failed.
@@ -852,6 +853,12 @@ components:
           type: string
           enum: [verified, empty, syncing, stale]
         index_verified_at: {type: string, format: date-time}
+        payment_index_start:
+          type: string
+          pattern: '^[0-9]+$'
+          description: >-
+            First height of continuous payment coverage through the indexed tip.
+            Omitted if there is no such suffix. Older individual matches may exist.
         kind:
           type: string
           enum: [kernel, output, payment_reference]
@@ -865,7 +872,7 @@ components:
         block_height_exact: {type: string, pattern: '^[0-9]+$'}
         block_hash:
           type: string
-          description: Hexadecimal creation hash when supplied by a live node.
+          description: Hexadecimal creation hash for a payment reference or a live lookup.
         block_conflict:
           type: boolean
           description: Present and true when the live creation hash differs from the indexed hash at that height. The response omits block_url in this case.
@@ -889,11 +896,11 @@ components:
     PaymentReference:
       type: object
       description: >-
-        Node-reported creation and spend data. Hashes and commitments are
+        Indexed or node-reported creation and spend data. Hashes and commitments are
         hexadecimal. The creation block hash and output hash must reproduce
         the queried payment reference. A spend alone cannot establish a match.
         Timestamps are Unix seconds.
-      required: [is_spent, commitment, output_hash, min_value_promise, min_value_promise_exact, mined_timestamp, mined_timestamp_exact]
+      required: [spend_status, commitment, output_hash, min_value_promise, min_value_promise_exact, mined_timestamp, mined_timestamp_exact]
       properties:
         commitment: {type: string}
         output_hash: {type: string}
@@ -904,7 +911,16 @@ components:
         min_value_promise_exact: {type: string, pattern: '^[0-9]+$'}
         mined_timestamp: {type: integer, minimum: 1}
         mined_timestamp_exact: {type: string, pattern: '^[0-9]+$'}
-        is_spent: {type: boolean}
+        spend_status:
+          type: string
+          enum: [spent, unspent, not_observed, burned]
+          description: >-
+            A matched spend has its own height and hash. Only a live node
+            can report unspent. A status of not_observed leaves both ownership
+            and spendability unknown. A burned output never enters the UTXO set.
+        is_spent:
+          type: boolean
+          description: Present for live observations and positive indexed spends. Omitted for burned or unknown status.
         spent_height: {type: integer, minimum: 0}
         spent_height_exact: {type: string, pattern: '^[0-9]+$'}
         spent_block_hash: {type: string}

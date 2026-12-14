@@ -235,3 +235,52 @@ func TestCheckpointTime(t *testing.T) {
 		}
 	}
 }
+
+func TestPaymentManifest(t *testing.T) {
+	// Compare uint64s past the JSON double precision boundary and every
+	// searchable byte field. Legacy coverage must remain distinguishable
+	// from an indexed block with no inputs.
+	block := func() *db.IndexedBlock {
+		achieved := uint64(1)
+		return &db.IndexedBlock{
+			Block: db.Block{AchievedDifficulty: &achieved},
+			Payments: &db.PaymentIndex{
+				Created: []db.Receipt{{Minimum: math.MaxUint64, Reference: bytes.Repeat([]byte{1}, 32), OutputHash: bytes.Repeat([]byte{2}, 32)}},
+				Spent:   [][]byte{bytes.Repeat([]byte{3}, 32)},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		field string
+		edit  func(b *db.IndexedBlock)
+	}{
+		{"Payments", func(b *db.IndexedBlock) { b.Payments = nil }},
+		{"Payments.Created[0].Minimum", func(b *db.IndexedBlock) { b.Payments.Created[0].Minimum-- }},
+		{"Payments.Created[0].Reference", func(b *db.IndexedBlock) { b.Payments.Created[0].Reference[0]++ }},
+		{"Payments.Created[0].OutputHash", func(b *db.IndexedBlock) { b.Payments.Created[0].OutputHash[0]++ }},
+		{"Payments.Spent[0]", func(b *db.IndexedBlock) { b.Payments.Spent[0][0]++ }},
+		{"Payments.Spent", func(b *db.IndexedBlock) { b.Payments.Spent = nil }},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			var out bytes.Buffer
+			m := newManifest(&out)
+			a, b := block(), block()
+			tc.edit(a)
+			if err := m.compare(0, a, b); err != nil {
+				t.Fatal(err)
+			}
+			totals := m.archive.summary()
+			if m.differences != 1 || m.incomplete != (tc.field == "Payments") || !bytes.Contains(out.Bytes(), []byte(tc.field)) || totals.PaymentBlocks != 1 || totals.SpentOutputs != 1 || totals.Receipts != 1 {
+				t.Fatalf("unexpected comparison %s %+v", out.String(), totals)
+			}
+		})
+	}
+	var out bytes.Buffer
+	m := newManifest(&out)
+	original, archive := block(), block()
+	original.Payments = nil
+	archive.Payments = &db.PaymentIndex{}
+	if err := m.compare(0, original, archive); err != nil || m.differences != 1 || !m.incomplete {
+		t.Fatalf("empty payment index looked like missing coverage: %v %s", err, out.String())
+	}
+}

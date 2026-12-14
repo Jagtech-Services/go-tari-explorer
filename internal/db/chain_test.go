@@ -73,7 +73,7 @@ func TestConcurrentMigrations(t *testing.T) {
 			if legacy {
 				// Install the actual previous release, including its two distinct 0003 names.
 				installBefore(t, d, "0012")
-				if err := upsertBlock(ctx, d.Pool, Block{Height: 42, Hash: "legacy", PowAlgo: "RXM"}); err != nil {
+				if _, err := d.Pool.Exec(ctx, `INSERT INTO blocks(height,hash,prev_hash,"timestamp",pow_algo) VALUES (42,'legacy','',0,'RXM')`); err != nil {
 					t.Fatal(err)
 				}
 			}

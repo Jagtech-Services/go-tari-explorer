@@ -19,6 +19,7 @@ import (
 
 	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/nodeclient"
+	"github.com/Jagtech-Services/go-tari-explorer/internal/txhash"
 	tg "github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 )
 
@@ -306,10 +307,10 @@ func (m *manifest) scan(ctx context.Context, d *db.DB, c *nodeclient.Client, o O
 	}
 	parent := previous
 	e := newEmission(o.Network)
-	domains := newBodyDomains(o.Network)
-	var kernels *mmrPeaks
+	domains := txhash.New(o.Network)
+	var kernels *txhash.Peaks
 	if from == 0 {
-		kernels = new(mmrPeaks)
+		kernels = new(txhash.Peaks)
 	}
 	var sums targetSums
 	var replay *lwmaReplay

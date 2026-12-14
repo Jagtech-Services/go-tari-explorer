@@ -2,13 +2,12 @@ package txsearch
 
 import (
 	"bytes"
-	"encoding/binary"
 	"encoding/hex"
 	"math"
 	"strings"
 
+	"github.com/Jagtech-Services/go-tari-explorer/internal/txhash"
 	tari "github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
-	"golang.org/x/crypto/blake2b"
 )
 
 // liveHeader checks the parts of a historical reply required to identify
@@ -41,17 +40,12 @@ func matchingChildren(body *tari.AggregateBody, raw []byte, kind Kind) int {
 	return matches
 }
 
-// Tari v6.3.0 common_types/src/payment_reference.rs and hashing/src/domains.rs.
-// The domain tag and each hasher update have little-endian u64 length prefixes.
 func paymentReference(blockHash, outputHash []byte) string {
-	const domain = "com.tari.base_layer.wallet.payment_reference.v1.payment_reference"
-	buf := make([]byte, 0, 3*8+len(domain)+2*32)
-	for _, part := range [][]byte{[]byte(domain), blockHash, outputHash} {
-		buf = binary.LittleEndian.AppendUint64(buf, uint64(len(part)))
-		buf = append(buf, part...)
+	if len(blockHash) != 32 || len(outputHash) != 32 {
+		return ""
 	}
-	hash := blake2b.Sum256(buf)
-	return hex.EncodeToString(hash[:])
+	h := txhash.PaymentReference([32]byte(blockHash), [32]byte(outputHash))
+	return hex.EncodeToString(h[:])
 }
 
 // The payref lookup must identify the creating block and output. The

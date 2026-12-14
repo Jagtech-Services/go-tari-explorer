@@ -45,7 +45,7 @@ During append, the reader can keep two pages in flight. Each page pins bodies, t
 ## Upgrade and reconcile
 
 1. Inventory the old interval. Preserve an immutable backup, restore result, binary, configuration, revision, chain tip and sampled discrepancies. Stop the old writers before freezing a final snapshot. Label disputed history and keep it out of routing.
-2. For pre-checkpoint history, provision a fresh empty database on the intended version. For an existing verified 0012 deployment, restore a copy and follow the [0013 procedure](#checkpoint-upgrade-and-rollback) below. Start a single indexing writer. The server, pollers and indexer normally run embedded migrations at startup. A session advisory lock serializes migration runners. Each migration and its full-name ledger record share a transaction. The two `0003` filenames are separate entries. Migration 0012 converts several bigint columns to numeric, adds indexes and introduces a checkpoint. It can rewrite tables and take exclusive locks.
+2. For pre-checkpoint history, provision a fresh empty database on the intended version. For a verified 0012 or 0013 checkpoint, restore a copy and follow the [upgrade procedure](#checkpoint-upgrade-and-rollback) below. Start a single indexing writer. The server, pollers and indexer normally run embedded migrations at startup. A session advisory lock serializes migration runners. Each migration and its full-name ledger record share a transaction. The two `0003` filenames are separate entries. Migration 0012 converts several bigint columns to numeric, adds indexes and introduces a checkpoint. It can rewrite tables and take exclusive locks.
 3. Run `indexer -mode=backfill -from=0`, or use the documented archival floor. CLI `-to=0` means the observed tip. A bounded range ending below that tip stays in syncing state. Each page is committed atomically. After interruption, inspect `chain_state`, confirm the genesis and published hash, then resume at the next height or replay an overlapping range. If the tip moved during a full backfill, catch up to a verified head before requesting `reconcile -full`. Freeze all writers before comparison. A prepend must meet the current interval. Resolve a changed branch with follow before resuming.
 4. Run `indexer -mode=audit` against the candidate. The local read-only scan checks schema, boundaries, unique block hashes, links, algorithm, child counts and positions, coinbase presence and basic measurement invariants. It can be expensive. Run after restoration, before cutover and periodically off peak. Alert on nonzero exit. Audit reports inconsistencies and leaves data unchanged.
 5. Run the [read-only comparison](reconcile.md) for every height and parent against an independent archival source. Compare full child counts, rewards from emission plus fees, raw and adjusted targets and achieved scores. Reconcile searches, pool labels and aggregate totals. Keep a dated manifest of results and all missing historical observations. Neither a consistent local audit nor a current tip proves historical agreement with another node.
@@ -57,19 +57,32 @@ A [second header witness](witness.md) can corroborate a body archive when only p
 
 Migration `0013_pending_tip` adds `pending_height`, `pending_hash` and `pending_work` with a check constraint on the single checkpoint row. These identify the peer head observed while an earlier SQL page was published. They prevent accepting a lower-work branch after a restart. The advertised head can be far ahead of the database. Only a verified **local** head carries `accumulated_work` and `verified_at`. A previously incomplete 0012 checkpoint starts without a trusted work bound. A matching continuation can establish one, but a height advantage alone cannot authorize deleting its existing suffix.
 
+Migration `0014_payment_index` adds the input count to each block and appends the output hash, payment reference and minimum value promise to each output. The `output_spends` table follows the consuming block so rolling back a suffix removes even spends of very old outputs. Existing blocks have a NULL input count. A zero count means the body was checked and had no spends. The migration builds indexes and validates constraints on existing tables under lock. Time it on the restored copy, including the [extra storage](retention.md#payment-storage), WAL and backup space. Drain all older processes before the migration. A previous writer cannot maintain these columns.
+
 1. Drain the old server, indexer, repair commands and pollers. Back up the database and migration ledger, restore to an isolated copy and confirm that only the intended network is present. Keep the original binaries and database together for rollback. Mixed writer versions can lose fork-choice information.
 2. Start one upgraded writer against the copy. Verify the ledger and checkpoint below. Inspect a stopped or read-only snapshot again after catch-up. A pending head requires an empty local work field and a null verification time. Require nonempty local work and a verification timestamp for a complete peer comparison. A zero pending height, empty pending hash and empty pending work mean no pending head.
-3. Before returning readers, run the audit, peer comparison and acceptance steps above. Diagnose a failed comparison from the frozen evidence. Do not edit work or quarantine fields by hand.
+3. Refresh [payment coverage](#payment-coverage) from archive bodies. Before returning readers, run the audit, peer comparison and acceptance steps above. Diagnose a failed comparison from the frozen evidence. Do not edit work or quarantine fields by hand.
 
 ```sql
-SELECT version FROM schema_migrations WHERE version = '0013_pending_tip';
+SELECT version FROM schema_migrations
+WHERE version IN ('0013_pending_tip', '0014_payment_index') ORDER BY version;
 SELECT start_height, tip_height, tip_hash, genesis_hash, revision, verified_at,
        accumulated_work, pending_height, pending_hash, pending_work,
        quarantine_reason <> '' AS quarantined
 FROM chain_state WHERE singleton;
 ```
 
-For rollback, withdraw the candidate and route to a previously verified stack if it still meets its own readiness checks. Restore the matched backup if necessary. The following manual rollback applies **only to 0013 on an isolated copy** with all processes stopped, no newer migrations, no pending head and a verified covered checkpoint. It must abort if catch-up is in progress. Run from the repository root in `psql`. Afterward, use the matching 0012 binary and repeat the audit and independent comparison. Starting a newer writer applies 0013 again.
+For rollback, withdraw the candidate and route to a previously verified stack if it still meets its own readiness checks. After any payment rows have been indexed, restore the matched backup and binaries. To undo an **unused 0014** on a stopped isolated copy with no later migration, run the following from the repository root with `psql`. The script aborts if it would discard indexed payment data. Confirm that the 0013 binary can audit the copy before returning it to service.
+
+```sql
+\set ON_ERROR_STOP on
+BEGIN;
+\i internal/db/migrations/0014_payment_index.down.sql
+DELETE FROM schema_migrations WHERE version = '0014_payment_index';
+COMMIT;
+```
+
+The following manual rollback applies **only to 0013 on an isolated copy** with all processes stopped, no newer migrations, no pending head and a verified covered checkpoint. It must abort if catch-up is in progress. Run from the repository root in `psql`. Afterward, use the matching 0012 binary and repeat the audit and independent comparison. Starting a newer writer applies its embedded migrations again.
 
 ```sql
 \set ON_ERROR_STOP on
@@ -78,6 +91,29 @@ BEGIN;
 DELETE FROM schema_migrations WHERE version = '0013_pending_tip';
 COMMIT;
 ```
+
+### Payment coverage
+
+Use a separate candidate and an unpruned node. A migration cannot reconstruct spends from commitments. For a complete rebuild use an empty database with `indexer -mode=backfill -from=0` through the tip. To refresh an existing verified checkpoint from genesis, run the same command with all other writers stopped. On a partial index use the declared first height to retain that floor. Check the indexed hashes before resuming an interrupted refresh. A continuation at `tip_height+1` only indexes new blocks. For existing gaps, resume at the earliest uncovered height.
+
+```sql
+SELECT count(*) AS blocks, count(payment_input_count) AS covered,
+       min(height) FILTER (WHERE payment_input_count IS NULL) AS first_gap,
+       max(height) FILTER (WHERE payment_input_count IS NULL) AS last_gap,
+       sum(payment_input_count) AS expected_spends
+FROM blocks;
+SELECT count(*) AS outputs, count(payment_reference) AS references FROM outputs;
+SELECT count(*) AS spends FROM output_spends;
+```
+
+For complete public-network coverage require a nonempty verified interval, no gaps, one reference per output, a matching spend count and a clean audit. Then compare the projection to [archive data](reconcile.md) for every height. The audit checks structure. It cannot validate the historical contents of individual rows against an archive.
+
+A search response can include `payment_index_start`. This decimal string is the first height of the uninterrupted indexed payment interval ending at `X-Index-Height`. A missing field means no such interval exists. Isolated older creations or spends can still be found. Compare the start with `X-Index-Start` before interpreting a miss.
+
+- `spent` requires positive evidence. Check the consuming block as well as the creation. An input can spend an output in the same block.
+- `burned` indicates an indexed burn output. The output never enters the unspent set.
+- `not_observed` means there is no matching indexed spend. It gives no assurance that the output can be spent. Index hits take precedence over live fallbacks.
+- `unspent` comes from a live node reporting an unspent payment. Check the observation time and any branch conflict. The optional `is_spent` boolean is omitted for `burned` and `not_observed`.
 
 ## Repairs
 

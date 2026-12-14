@@ -38,6 +38,17 @@ For two samples separated by D days, compute the following per table.
   A smaller table file is not guaranteed. Investigate pressure before
   scheduling more writes or considering an offline rewrite.
 
+### Payment storage
+
+Include the `outputs` table, its payment reference index, `output_spends`
+and the partial index on `blocks` when estimating upgrade costs. A full
+archive refresh adds a reference and output hash to each created output
+and one row per consumed input. A migrated database with unknown historical
+coverage can significantly underestimate the final size. Measure a dense
+interval as well as typical blocks. Keep headroom for the backup, the
+shadow database, WAL, index builds and maintenance. The retention command
+leaves this canonical history intact.
+
 ## Before any deletion
 
 1. Record the owner-approved evidence retention policy for the specific feed

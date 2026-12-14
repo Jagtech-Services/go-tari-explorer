@@ -4,7 +4,7 @@
 //
 // A 64-byte query is a full kernel signature (public nonce and scalar).
 // A 32-byte query may be an indexed scalar, output commitment or payment
-// reference. After both indexed lookups miss, the live checks cover unspent
+// reference. After all indexed lookups miss, the live checks cover unspent
 // commitments and payment references. A single live match is marked partial
 // when the other RPC failed. A miss describes only the sources consulted.
 package txsearch
@@ -50,11 +50,14 @@ type Result struct {
 	Kind        Kind
 	Source      Source
 	BlockHeight uint64
-	BlockHash   string // Hex creation hash. Omitted for indexed results.
+	BlockHash   string // Hex creation hash for live or payment lookups.
 
 	Kernel           *db.Kernel
 	Output           *db.Output
 	PaymentReference *tari_generated.PaymentReferenceResponse
+	// Only positive indexed spends establish a spend. A missing spend does
+	// not attest to current membership in the node’s UTXO set.
+	SpendStatus string
 }
 
 // DBSearcher is the subset of *internal/db.DB's methods txsearch needs for the
@@ -64,6 +67,7 @@ type DBSearcher interface {
 	FindKernelByExcessSigSignature(ctx context.Context, sig []byte) (db.Kernel, error)
 	FindKernelByExcessSig(ctx context.Context, nonce, sig []byte) (db.Kernel, error)
 	FindOutputByCommitment(ctx context.Context, commitment []byte) (db.Output, error)
+	FindPaymentByReference(ctx context.Context, ref []byte) (db.IndexedPayment, error)
 }
 
 // NodeSearcher is the subset of *internal/nodeclient.Client's methods txsearch needs
@@ -150,9 +154,15 @@ func (s *Searcher) search32(ctx context.Context, query string, raw []byte) (Resu
 		if oErr != nil && !errors.Is(oErr, pgx.ErrNoRows) {
 			return Result{}, fmt.Errorf("txsearch: find output by commitment: %w", oErr)
 		}
+		p, pErr := s.DB.FindPaymentByReference(ctx, raw)
+		if pErr != nil && !errors.Is(pErr, pgx.ErrNoRows) {
+			return Result{}, fmt.Errorf("txsearch: find indexed payment: %w", pErr)
+		}
 		switch {
-		case kErr == nil && oErr == nil:
+		case kErr == nil && oErr == nil || pErr == nil && (kErr == nil || oErr == nil):
 			return Result{}, ErrAmbiguous
+		case pErr == nil:
+			return indexedPayment(query, raw, p)
 		case kErr == nil:
 			return Result{Query: query, Found: true, Kind: KindKernel, Source: SourceIndexed, BlockHeight: k.BlockHeight, Kernel: &k}, nil
 		case oErr == nil:
@@ -200,12 +210,46 @@ func (s *Searcher) search32(ctx context.Context, query string, raw []byte) (Resu
 	if len(refs) == 1 {
 		ref := refs[0]
 		return Result{Query: query, Found: true, Partial: utxoErr != nil, Kind: KindPaymentReference, Source: SourceLive,
-			BlockHeight: ref.GetBlockHeight(), BlockHash: hex.EncodeToString(ref.GetBlockHash()), PaymentReference: ref}, nil
+			BlockHeight: ref.GetBlockHeight(), BlockHash: hex.EncodeToString(ref.GetBlockHash()), PaymentReference: ref, SpendStatus: liveSpend(ref.IsSpent)}, nil
 	}
 	if err := errors.Join(utxoErr, refErr); err != nil {
 		return Result{}, fmt.Errorf("txsearch: incomplete live lookup: %w", err)
 	}
 	return Result{Query: query}, nil
+}
+
+func liveSpend(spent bool) string {
+	if spent {
+		return "spent"
+	}
+	return "unspent"
+}
+
+func indexedPayment(query string, raw []byte, p db.IndexedPayment) (Result, error) {
+	key := hex.EncodeToString(raw)
+	ref := &tari_generated.PaymentReferenceResponse{
+		PaymentReferenceHex: key, BlockHeight: p.Height, BlockHash: p.Hash, MinedTimestamp: p.Timestamp,
+		OutputHash: p.OutputHash, Commitment: p.Commitment, MinValuePromise: p.Minimum,
+	}
+	state := "not_observed"
+	if p.Burned {
+		state = "burned"
+	}
+	if p.SpentHeight != nil {
+		if p.Burned || p.SpentTimestamp == nil {
+			return Result{}, db.ErrStaleChain
+		}
+		ref.IsSpent = true
+		ref.SpentHeight = *p.SpentHeight
+		ref.SpentBlockHash = p.SpentHash
+		ref.SpentTimestamp = *p.SpentTimestamp
+		state = "spent"
+	}
+	if !validReference(key, ref) {
+		return Result{}, db.ErrStaleChain
+	}
+	return Result{Query: query, Found: true, Kind: KindPaymentReference, Source: SourceIndexed,
+		BlockHeight: p.Height, BlockHash: hex.EncodeToString(p.Hash), PaymentReference: ref, SpendStatus: state}, nil
 }
 
 // search64 handles a 64-byte query: a full (public_nonce || signature) Signature, per

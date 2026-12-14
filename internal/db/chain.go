@@ -46,9 +46,10 @@ func (s ChainState) WorkAnchor() WorkAnchor {
 }
 
 type IndexedBlock struct {
-	Block   Block
-	Kernels []Kernel
-	Outputs []Output
+	Block    Block
+	Kernels  []Kernel
+	Outputs  []Output
+	Payments *PaymentIndex
 }
 
 var ErrStaleChain = errors.New("db: canonical state changed during fetch")
@@ -132,6 +133,9 @@ func (d *DB) publish(ctx context.Context, expected ChainState, rows []IndexedBlo
 		}
 		if i > 0 && (rows[i-1].Block.Height+1 != b.Height || rows[i-1].Block.Hash != b.PrevHash) {
 			return fmt.Errorf("db: noncontiguous batch at %d", b.Height)
+		}
+		if err := r.validatePayments(); err != nil {
+			return err
 		}
 		for n, k := range r.Kernels {
 			if int(k.Index) != n {
@@ -263,21 +267,35 @@ func (d *DB) publish(ctx context.Context, expected ChainState, rows []IndexedBlo
 
 func storeRange(ctx context.Context, tx pgx.Tx, rows []IndexedBlock) error {
 	from, to := rows[0].Block.Height, rows[len(rows)-1].Block.Height
-	for _, q := range []string{`DELETE FROM kernels WHERE block_height BETWEEN $1 AND $2`, `DELETE FROM outputs WHERE block_height BETWEEN $1 AND $2`, `DELETE FROM block_kernels WHERE block_height BETWEEN $1 AND $2`} {
+	for _, q := range []string{`DELETE FROM kernels WHERE block_height BETWEEN $1 AND $2`, `DELETE FROM outputs WHERE block_height BETWEEN $1 AND $2`, `DELETE FROM output_spends WHERE block_height BETWEEN $1 AND $2`, `DELETE FROM block_kernels WHERE block_height BETWEEN $1 AND $2`} {
 		if _, err := tx.Exec(ctx, q, from, to); err != nil {
 			return err
 		}
 	}
-	var kernels, outputs [][]any
+	var kernels, outputs, spends [][]any
 	for _, r := range rows {
+		r.Block.paymentInputs = nil
+		if p := r.Payments; p != nil {
+			n := int32(len(p.Spent))
+			r.Block.paymentInputs = &n
+			for i, hash := range p.Spent {
+				spends = append(spends, []any{r.Block.Height, i, hash})
+			}
+		}
 		if err := upsertBlock(ctx, tx, r.Block); err != nil {
 			return err
 		}
 		for _, k := range r.Kernels {
 			kernels = append(kernels, []any{r.Block.Height, k.Index, k.Features, k.Fee, k.LockHeight, nonNilBytes(k.Excess), nonNilBytes(k.ExcessSigNonce), nonNilBytes(k.ExcessSigSignature), nonNilBytes(k.Hash)})
 		}
-		for _, o := range r.Outputs {
-			outputs = append(outputs, []any{r.Block.Height, o.Index, o.FeaturesVersion, o.OutputType, o.Maturity, nonNilBytes(o.CoinbaseExtra), nonNilBytes(o.Commitment)})
+		for i, o := range r.Outputs {
+			var hash, ref []byte
+			var minimum *uint64
+			if p := r.Payments; p != nil {
+				receipt := &p.Created[i]
+				hash, ref, minimum = receipt.OutputHash, receipt.Reference, &receipt.Minimum
+			}
+			outputs = append(outputs, []any{r.Block.Height, o.Index, o.FeaturesVersion, o.OutputType, o.Maturity, nonNilBytes(o.CoinbaseExtra), nonNilBytes(o.Commitment), hash, ref, minimum})
 		}
 	}
 	if len(kernels) > 0 {
@@ -286,8 +304,13 @@ func storeRange(ctx context.Context, tx pgx.Tx, rows []IndexedBlock) error {
 		}
 	}
 	if len(outputs) > 0 {
-		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"outputs"}, []string{"block_height", "output_index", "features_version", "output_type", "maturity", "coinbase_extra", "commitment"}, pgx.CopyFromRows(outputs)); err != nil {
+		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"outputs"}, []string{"block_height", "output_index", "features_version", "output_type", "maturity", "coinbase_extra", "commitment", "output_hash", "payment_reference", "minimum_value_promise"}, pgx.CopyFromRows(outputs)); err != nil {
 			return fmt.Errorf("db: publish outputs: %w", err)
+		}
+	}
+	if len(spends) > 0 {
+		if _, err := tx.CopyFrom(ctx, pgx.Identifier{"output_spends"}, []string{"block_height", "input_index", "output_hash"}, pgx.CopyFromRows(spends)); err != nil {
+			return fmt.Errorf("db: publish spends: %w", err)
 		}
 	}
 	return nil

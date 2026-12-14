@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Jagtech-Services/go-tari-explorer/internal/txhash"
 	tari "github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/jackc/pgx/v5"
 )
@@ -82,6 +83,37 @@ func publicPeer(t *testing.T, network uint32, tip, work uint64, mutate func(*tar
 				})
 			}
 		}
+		// Public-network projections require complete V0 output preimages.
+		zero := make([]byte, 32)
+		sig := &tari.ComAndPubSignature{EphemeralCommitment: zero, EphemeralPubkey: zero, UA: zero, UX: zero, UY: zero}
+		d := txhash.New(network)
+		for i, o := range b.Body.Outputs {
+			o.MetadataSignature = sig
+			o.SenderOffsetPublicKey = zero
+			o.Covenant = []byte{0}
+			digest, err := d.Output(o)
+			if err != nil {
+				panic(err)
+			}
+			o.Hash = digest[:]
+			if i < len(b.Body.Inputs) {
+				b.Body.Inputs[i] = &tari.TransactionInput{Features: o.Features, Commitment: o.Commitment, SenderOffsetPublicKey: zero, MetadataSignature: sig, Covenant: []byte{0}, RangeproofHash: zero}
+			}
+		}
+		for _, in := range b.Body.Inputs {
+			in.ScriptSignature = sig
+			hash, err := d.Input(in)
+			if err != nil {
+				panic(err)
+			}
+			in.Hash = hash[:]
+		}
+		inRoot, outRoot, err := txhash.BlockRoots(b.Body)
+		if err != nil {
+			panic(err)
+		}
+		b.Header.InputMr = inRoot[:]
+		b.Header.BlockOutputMr = outRoot[:]
 		if mutate != nil {
 			mutate(b)
 		}
