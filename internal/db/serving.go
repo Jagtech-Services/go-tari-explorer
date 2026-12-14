@@ -22,9 +22,7 @@ func (d *DB) ServingState(ctx context.Context) (ChainState, error) {
 		}
 		var valid bool
 		if !s.Initialized {
-			err = q.QueryRow(ctx, `SELECT NOT EXISTS(SELECT FROM blocks)
-    AND NOT EXISTS(SELECT FROM kernels) AND NOT EXISTS(SELECT FROM outputs)
-    AND NOT EXISTS(SELECT FROM block_kernels)`).Scan(&valid)
+			err = q.QueryRow(ctx, emptyHistorySQL).Scan(&valid)
 		} else if s.Start <= s.Height && s.Revision > 0 {
 			err = q.QueryRow(ctx, servingBounds, s.Start, s.Height, s.Hash, s.GenesisHash).Scan(&valid)
 		}

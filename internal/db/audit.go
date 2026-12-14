@@ -6,6 +6,14 @@ import (
 	"fmt"
 )
 
+// An interrupted data-only restore can leave child rows even when the
+// checkpoint and blocks are absent. Never serve that state as a fresh index
+// or let the first publication overwrite those rows. Observations have a
+// separate lifecycle and do not establish canonical coverage.
+const emptyHistorySQL = `SELECT NOT EXISTS(SELECT FROM blocks)
+ AND NOT EXISTS(SELECT FROM kernels) AND NOT EXISTS(SELECT FROM outputs)
+ AND NOT EXISTS(SELECT FROM output_spends) AND NOT EXISTS(SELECT FROM block_kernels)`
+
 // A restore can leave child rows beyond the checkpoint even if the
 // catalog lists foreign keys. A scan driven by blocks misses those rows.
 // Ask for each extreme directly. A generic plan for NOT EXISTS(height < $1)
