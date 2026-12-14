@@ -254,3 +254,36 @@ func TestSnapshotWriterRejectsOldBranch(t *testing.T) {
 		t.Fatal("unguarded write allowed", err)
 	}
 }
+
+// A recent window borrows one predecessor outside the range, rejects a
+// mismatching hash and a gap even if the last seen hash happens to match.
+func TestBoundedTimeWindowAndMissingAlgorithm(t *testing.T) {
+	d := openTestDB(t)
+	ctx := context.Background()
+	for _, b := range []Block{
+		{Height: 8, Hash: "a", Timestamp: 100, PowAlgo: "RXM"},
+		{Height: 9, Hash: "b", PrevHash: "a", Timestamp: 120, PowAlgo: "RXM"},
+		{Height: 10, Hash: "c", PrevHash: "wrong", Timestamp: 151, PowAlgo: "SHA3X"},
+		{Height: 12, Hash: "d", PrevHash: "c", Timestamp: 211, PowAlgo: "SHA3X"},
+		{Height: 13, Hash: "e", PrevHash: "d", Timestamp: 205, PowAlgo: "SHA3X"},
+	} {
+		if err := d.UpsertBlock(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := d.BlockTimeDeltaBuckets(ctx, 1, 9, 13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 4 || rows[0].SampleCount != 1 || rows[0].MedianSeconds == nil || *rows[0].MedianSeconds != 20 || rows[1].SampleCount != 0 || rows[1].MedianSeconds != nil || rows[2].SampleCount != 0 || rows[3].SampleCount != 1 || rows[3].MedianSeconds == nil || *rows[3].MedianSeconds != -6 {
+		t.Fatalf("wrong predecessor or time delta: %+v", rows)
+	}
+	summary, err := d.BlockTimeSummary(ctx, 9, 13)
+	if err != nil || summary.SampleCount != 2 || summary.Median == nil || *summary.Median != 7 {
+		t.Fatalf("summary %+v: %v", summary, err)
+	}
+	current, err := d.CurrentDifficultyPerAlgo(ctx)
+	if err != nil || len(current) != 2 || current[0].Algo != "RXM" || current[0].Height != 9 || current[1].Algo != "SHA3X" || current[1].Height != 13 {
+		t.Fatalf("latest %+v: %v", current, err)
+	}
+}

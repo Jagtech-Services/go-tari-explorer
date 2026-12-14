@@ -1003,24 +1003,23 @@ type BlockTimeBucketRow struct {
 	SampleCount   int64    `json:"sample_count"`
 }
 
-// blockTimeDeltasCTE computes, for each block in [fromHeight, toHeight], its time delta
-// (seconds) from its immediate height-1 predecessor via a self-LEFT JOIN. delta_seconds
-// is NULL whenever that predecessor row doesn't exist (an indexing gap) so it's simply
-// excluded by every aggregate below (Postgres aggregates ignore NULL input) rather than
-// poisoning the average/median/etc. or crashing. This is shared textually (not as a Go
-// helper - Postgres doesn't let us parameterize a CTE across two separate queries) by
-// both BlockTimeDeltaBuckets and BlockTimeSummary; keep them in sync if this changes.
-// Takes fromHeight/toHeight as $1/$2; callers needing an additional bucketSize
-// parameter (BlockTimeDeltaBuckets) bind it as $3 in their own SELECT.
+// Read one extra height to include the first in-range delta. Check both
+// height and parent hash before using the ordered predecessor. An unbounded
+// self-join can scan the entire chain even for a small recent window.
 const blockTimeDeltasCTE = `
-	WITH deltas AS (
-		SELECT
-			b.height,
-			b.timestamp - p.timestamp AS delta_seconds
-		FROM blocks b
-		LEFT JOIN blocks p ON p.height = b.height - 1 AND p.hash=b.prev_hash
-		WHERE b.height BETWEEN $1 AND $2
-	)
+ WITH adjacent AS (
+  SELECT height, "timestamp", prev_hash,
+         lag(height) OVER w AS prev_height,
+         lag(hash) OVER w AS indexed_parent,
+         lag("timestamp") OVER w AS prev_time
+  FROM blocks
+  WHERE height BETWEEN $1::bigint - 1 AND $2
+  WINDOW w AS (ORDER BY height)
+ ), deltas AS (
+  SELECT height, CASE WHEN prev_height=height-1 AND indexed_parent=prev_hash
+                       THEN "timestamp"-prev_time END AS delta_seconds
+  FROM adjacent WHERE height >= $1
+ )
 `
 
 // BlockTimeDeltaBuckets groups blocks in [fromHeight, toHeight] (inclusive) into the same
@@ -1301,13 +1300,17 @@ type CurrentDifficultyRow struct {
 }
 
 // CurrentDifficultyPerAlgo probes one descending index range per supported
-// algorithm. Missing algorithms do not require scanning unrelated history.
+// algorithm. Seek to the first (algorithm ASC, height DESC) key at or
+// beyond the requested name and check equality after LIMIT. A simple
+// equality predicate can make the planner walk the entire height index
+// backward for a missing algorithm, even with a composite index available.
 func (d *DB) CurrentDifficultyPerAlgo(ctx context.Context) ([]CurrentDifficultyRow, error) {
 	rows, err := d.reader(ctx).Query(ctx, `
 		SELECT b.pow_algo,b.difficulty,b.height,b.adjusted_difficulty
  FROM (VALUES ('C29'),('RXM'),('RXT'),('SHA3X')) a(name)
  CROSS JOIN LATERAL (SELECT pow_algo,difficulty,height,adjusted_difficulty
-   FROM blocks WHERE pow_algo=a.name ORDER BY height DESC LIMIT 1) b
+   FROM blocks WHERE pow_algo>=a.name ORDER BY pow_algo ASC,height DESC LIMIT 1) b
+ WHERE b.pow_algo=a.name
  ORDER BY b.pow_algo
 	`)
 	if err != nil {
