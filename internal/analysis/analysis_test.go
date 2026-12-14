@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
@@ -91,7 +92,7 @@ func TestAlgoDistribution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AlgoDistribution: %v", err)
 	}
-	if got, want := order, AlgoOrder; len(got) != len(want) {
+	if got, want := order, AlgoOrder; !slices.Equal(got, want) {
 		t.Fatalf("series order = %v, want %v", got, want)
 	}
 	if len(points) != 2 {
@@ -157,13 +158,8 @@ func TestPoolShare(t *testing.T) {
 	}
 	// order: real pools by descending total (poolA, poolB), then unknown, then other.
 	wantOrder := []string{"poolA", "poolB", "unknown", "other"}
-	if len(order) != len(wantOrder) {
+	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("order = %v, want %v", order, wantOrder)
-	}
-	for i, name := range wantOrder {
-		if order[i] != name {
-			t.Errorf("order[%d] = %q, want %q (full order %v)", i, order[i], name, order)
-		}
 	}
 }
 
@@ -228,13 +224,8 @@ func TestPoolShare_WithMappings(t *testing.T) {
 		t.Errorf("raw JagtechE0ARs must not appear as its own series once mapped, got series=%+v", series)
 	}
 	wantOrder := []string{"Jagtech", "pool.kryptex.com", "unknown"}
-	if len(order) != len(wantOrder) {
+	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("order = %v, want %v", order, wantOrder)
-	}
-	for i, name := range wantOrder {
-		if order[i] != name {
-			t.Errorf("order[%d] = %q, want %q (full order %v)", i, order[i], name, order)
-		}
 	}
 }
 
@@ -262,7 +253,7 @@ func TestPoolAlgoBreakdown(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PoolAlgoBreakdown: %v", err)
 	}
-	if len(order) != len(AlgoOrder) {
+	if !slices.Equal(order, AlgoOrder) {
 		t.Fatalf("order = %v, want %v", order, AlgoOrder)
 	}
 	if len(points) != 1 {
@@ -477,13 +468,8 @@ func TestDifficulty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Difficulty: %v", err)
 	}
-	if len(order) != len(AlgoOrder) {
+	if !slices.Equal(order, AlgoOrder) {
 		t.Fatalf("order = %v, want %v", order, AlgoOrder)
-	}
-	for i, name := range AlgoOrder {
-		if order[i] != name {
-			t.Errorf("order[%d] = %q, want %q (full order %v)", i, order[i], name, order)
-		}
 	}
 	if len(points) != 2 {
 		t.Fatalf("len(points) = %d, want 2", len(points))
@@ -561,7 +547,7 @@ func TestRewardsByAlgo(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RewardsByAlgo: %v", err)
 	}
-	if len(order) != len(AlgoOrder) {
+	if !slices.Equal(order, AlgoOrder) {
 		t.Fatalf("order = %v, want %v", order, AlgoOrder)
 	}
 	if len(points) != 2 {
@@ -628,7 +614,7 @@ func TestRewardsByPool_WithMappings(t *testing.T) {
 		t.Errorf("unknown = %v, want 4000000", series["unknown"])
 	}
 	wantOrder := []string{"Jagtech", "pool.kryptex.com", "unknown"}
-	if len(order) != len(wantOrder) {
+	if !slices.Equal(order, wantOrder) {
 		t.Fatalf("order = %v, want %v", order, wantOrder)
 	}
 }

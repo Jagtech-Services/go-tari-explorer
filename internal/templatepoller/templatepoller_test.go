@@ -3,6 +3,7 @@ package templatepoller
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -49,11 +50,9 @@ func (f *fakeFetcher) GetNewBlockTemplate(ctx context.Context, algo tari_generat
 // package's tests assert on exactly which snapshots were upserted (and how many times)
 // without a database at all.
 type fakeSnapshotUpserter struct {
-	// seen tracks which (algo, height) pairs have already been "inserted", so
-	// repeated upserts of the same pair report inserted=false - a minimal in-memory
-	// stand-in for the real ON CONFLICT (algo, height) DO NOTHING behavior.
-	seen map[[2]any]bool
-	rows []db.TemplateDifficultySnapshot
+	// Track updates to an existing height separately from insertions.
+	positions map[[2]any]int
+	rows      []db.TemplateDifficultySnapshot
 
 	err error
 	// calls counts how many times UpsertTemplateDifficultySnapshot was invoked.
@@ -65,14 +64,17 @@ func (f *fakeSnapshotUpserter) UpsertTemplateDifficultySnapshot(ctx context.Cont
 	if f.err != nil {
 		return false, f.err
 	}
-	if f.seen == nil {
-		f.seen = map[[2]any]bool{}
+	if f.positions == nil {
+		f.positions = map[[2]any]int{}
 	}
 	key := [2]any{s.Algo, s.Height}
-	if f.seen[key] {
+	if i, ok := f.positions[key]; ok {
+		if !s.RecordedAt.Before(f.rows[i].RecordedAt) {
+			f.rows[i] = s
+		}
 		return false, nil
 	}
-	f.seen[key] = true
+	f.positions[key] = len(f.rows)
 	f.rows = append(f.rows, s)
 	return true, nil
 }
@@ -191,57 +193,31 @@ func TestTick_OneAlgoFetchErrorDoesNotBlockOthers(t *testing.T) {
 	}
 }
 
-// TestTick_AlreadyKnownHeightStillCallsUpsert proves the poller does NOT do its own
-// height-change detection - it calls UpsertTemplateDifficultySnapshot every tick for
-// every algo it successfully fetches, even when the template height hasn't changed
-// since the previous tick. Idempotency (no duplicate row, no error) is entirely the
-// DB layer's job via ON CONFLICT DO NOTHING, exercised here through
-// fakeSnapshotUpserter's own dedup bookkeeping rather than a real Postgres connection.
+// Same-height polls still publish corrections and refresh the observation time.
 func TestTick_AlreadyKnownHeightStillCallsUpsert(t *testing.T) {
-	template := &tari_generated.NewBlockTemplateResponse{
-		NewBlockTemplate: &tari_generated.NewBlockTemplate{
-			Header: &tari_generated.NewBlockHeaderTemplate{PrevHash: make([]byte, 32), Height: 1000},
-		},
-		MinerData: &tari_generated.MinerData{TargetDifficulty: 111, Reward: 5000},
-	}
-	fetcher := &fakeFetcher{
-		resp: map[tari_generated.PowAlgo_PowAlgos]*tari_generated.NewBlockTemplateResponse{
-			tari_generated.PowAlgo_POW_ALGOS_RANDOMXM: template,
-			tari_generated.PowAlgo_POW_ALGOS_SHA3X:    template,
-			tari_generated.PowAlgo_POW_ALGOS_RANDOMXT: template,
-			tari_generated.PowAlgo_POW_ALGOS_CUCKAROO: template,
-		},
-	}
+	fetcher := templatesForAllAlgos()
 	upserter := &fakeSnapshotUpserter{}
 	poller := New(fetcher, upserter)
-
-	firstN, err := poller.Tick(context.Background())
-	if err != nil {
-		t.Fatalf("Tick (1st): %v", err)
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	poller.Now = func() time.Time { return now }
+	if n, err := poller.Tick(t.Context()); err != nil || n != 4 {
+		t.Fatalf("initial templates: inserted=%d, err=%v", n, err)
 	}
-	if firstN != 4 {
-		t.Fatalf("expected 4 rows inserted on first observation of 4 algos, got %d", firstN)
+	now = now.Add(time.Second)
+	for _, response := range fetcher.resp {
+		response.MinerData.TargetDifficulty = 222
+		response.MinerData.Reward = 6000
 	}
-
-	secondN, err := poller.Tick(context.Background())
-	if err != nil {
-		t.Fatalf("Tick (2nd): %v", err)
+	if n, err := poller.Tick(t.Context()); err != nil || n != 0 {
+		t.Fatalf("corrections: inserted=%d, err=%v", n, err)
 	}
-	if secondN != 0 {
-		t.Fatalf("expected 0 NEW rows on the second tick (unchanged height), got %d", secondN)
+	if fetcher.calls != 8 || upserter.calls != 8 || len(upserter.rows) != 4 {
+		t.Fatalf("got %d fetches, %d upserts and %d rows, want 8, 8 and 4", fetcher.calls, upserter.calls, len(upserter.rows))
 	}
-
-	// The poller itself must still have called Upsert once per algo on both ticks -
-	// it's the fake DB's dedup, not the poller, that turned the 2nd tick's inserts
-	// into no-ops.
-	if fetcher.calls != 8 {
-		t.Fatalf("expected 8 total fetch calls across 2 ticks (4 algos x 2), got %d", fetcher.calls)
-	}
-	if upserter.calls != 8 {
-		t.Fatalf("expected the poller to call Upsert 8 times across 2 ticks (4 algos x 2), not skip the 2nd tick's calls, got %d", upserter.calls)
-	}
-	if len(upserter.rows) != 4 {
-		t.Fatalf("expected exactly 4 total rows ever inserted (no duplicates), got %d", len(upserter.rows))
+	for _, r := range upserter.rows {
+		if r.TargetDifficulty != 222 || r.Reward != 6000 || !r.RecordedAt.Equal(now) {
+			t.Errorf("stale template after correction: %+v", r)
+		}
 	}
 }
 
@@ -287,6 +263,82 @@ func templatesForAllAlgos() *fakeFetcher {
 		}
 	}
 	return f
+}
+
+func TestTickRejectsMalformedTemplateAndKeepsOtherAlgorithms(t *testing.T) {
+	const bad = tari_generated.PowAlgo_POW_ALGOS_SHA3X
+	const other = tari_generated.PowAlgo_POW_ALGOS_CUCKAROO
+	for _, tc := range []struct {
+		name          string
+		breakResponse func(*tari_generated.NewBlockTemplateResponse)
+	}{
+		{"no template", func(r *tari_generated.NewBlockTemplateResponse) { r.NewBlockTemplate = nil }},
+		{"no header", func(r *tari_generated.NewBlockTemplateResponse) { r.NewBlockTemplate.Header = nil }},
+		{"zero height", func(r *tari_generated.NewBlockTemplateResponse) { r.NewBlockTemplate.Header.Height = 0 }},
+		{"height overflow", func(r *tari_generated.NewBlockTemplateResponse) { r.NewBlockTemplate.Header.Height = math.MaxInt64 + 1 }},
+		{"short parent", func(r *tari_generated.NewBlockTemplateResponse) {
+			r.NewBlockTemplate.Header.PrevHash = make([]byte, 31)
+		}},
+		{"long parent", func(r *tari_generated.NewBlockTemplateResponse) {
+			r.NewBlockTemplate.Header.PrevHash = make([]byte, 33)
+		}},
+		{"no miner data", func(r *tari_generated.NewBlockTemplateResponse) { r.MinerData = nil }},
+		{"zero target", func(r *tari_generated.NewBlockTemplateResponse) { r.MinerData.TargetDifficulty = 0 }},
+		{"miner algorithm", func(r *tari_generated.NewBlockTemplateResponse) {
+			r.MinerData.Algo = &tari_generated.PowAlgo{PowAlgo: other}
+		}},
+		{"header algorithm", func(r *tari_generated.NewBlockTemplateResponse) {
+			r.NewBlockTemplate.Header.Pow = &tari_generated.ProofOfWork{PowAlgo: uint64(other)}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := templatesForAllAlgos()
+			tc.breakResponse(f.resp[bad])
+			sink := &fakeSnapshotUpserter{}
+			n, err := New(f, sink).Tick(t.Context())
+			if err == nil || n != 3 || f.calls != 4 || sink.calls != 3 {
+				t.Fatalf("got %d fetches, %d writes, %d inserts, err=%v", f.calls, sink.calls, n, err)
+			}
+			for _, r := range sink.rows {
+				if r.Algo == "SHA3X" {
+					t.Fatal("persisted a malformed template")
+				}
+			}
+		})
+	}
+}
+
+// Keep all changes to the scripted response on the polling goroutine.
+type missingFirstTemplate struct{ *fakeFetcher }
+
+func (f missingFirstTemplate) GetNewBlockTemplate(ctx context.Context, algo tari_generated.PowAlgo_PowAlgos) (*tari_generated.NewBlockTemplateResponse, error) {
+	resp, err := f.fakeFetcher.GetNewBlockTemplate(ctx, algo)
+	if algo == tari_generated.PowAlgo_POW_ALGOS_RANDOMXM && f.callsByAlgo[algo] == 1 {
+		return nil, nil
+	}
+	return resp, err
+}
+
+func TestRunRetriesMissingTemplate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := missingFirstTemplate{templatesForAllAlgos()}
+		const algo = tari_generated.PowAlgo_POW_ALGOS_RANDOMXM
+		sink := &fakeSnapshotUpserter{}
+		p := New(f, sink)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- p.Run(ctx, time.Second) }()
+		// Three valid results on the first tick, all four on the second.
+		time.Sleep(1500 * time.Millisecond)
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run: %v", err)
+		}
+		if len(sink.rows) != 4 || sink.calls != 7 || f.callsByAlgo[algo] != 2 {
+			t.Fatalf("recovery: got %d rows, %d writes and %d RXM attempts", len(sink.rows), sink.calls, f.callsByAlgo[algo])
+		}
+	})
 }
 
 func TestRun_TicksUntilContextCancelled(t *testing.T) {
