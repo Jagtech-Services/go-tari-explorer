@@ -68,6 +68,13 @@ func TestSearchIndexedPayments(t *testing.T) {
 			} else if v.PaymentStart == nil || *v.PaymentStart != 0 {
 				t.Fatal("missing genesis coverage")
 			}
+			// HTML includes the same receipt evidence as the API, including
+			// identifiers and the exact amount bound supplied by the node.
+			for _, value := range []string{"Payment reference", "Output hash", "Commitment", "Minimum value promise", p.OutputHash, p.Commitment, "18446744073709551615", "1970-01-01 00:16:41 UTC"} {
+				if !strings.Contains(body, value) {
+					t.Errorf("HTML missing %q", value)
+				}
+			}
 			switch state {
 			case "spent", "same genesis":
 				h := uint64(1)
@@ -76,6 +83,9 @@ func TestSearchIndexedPayments(t *testing.T) {
 				}
 				if p.SpendStatus != "spent" || p.IsSpent == nil || !*p.IsSpent || p.SpentHeightExact == nil || *p.SpentHeightExact != h || p.SpentBlockURL != fmt.Sprintf("/api/blocks/%d", h) || !strings.Contains(body, "Spent at height") {
 					t.Fatalf("spend mismatch: %+v", p)
+				}
+				if !strings.Contains(body, p.SpentBlockHash) || !strings.Contains(body, "Spending block hash") || (state == "spent" && !strings.Contains(body, "1970-01-01 00:16:40 UTC")) {
+					t.Fatal("missing spending block evidence")
 				}
 			case "burned":
 				if p.SpendStatus != "burned" || p.IsSpent != nil || !strings.Contains(body, "Burned") {

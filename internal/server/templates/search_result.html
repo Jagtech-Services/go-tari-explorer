@@ -1,10 +1,10 @@
 {{define "title"}}Transaction search · Tari explorer{{end}}
 {{define "content"}}
 <h2>Search</h2>
-<p>Search checks mined blocks in the index and, when available, on a base node. It does not check pending transactions in the mempool.</p>
+<p>Search mined blocks by kernel excess signature, output commitment or payment reference. This search does not check pending transactions.</p>
 <form action="/search" method="get" class="search-form">
-    <label>Kernel excess signature, output commitment or payment reference (hex)<br>
-        <input type="text" name="q" value="{{.Query}}" size="60">
+    <label>Hex identifier (64 or 128 characters)<br>
+        <input type="text" name="q" value="{{.Query}}" size="60" spellcheck="false" autocapitalize="none">
     </label>
     <button type="submit">Search</button>
 </form>
@@ -16,17 +16,18 @@
     {{else if .Index.Initialized}}<p class="empty-note">Payment reference coverage is incomplete. Pruned nodes can miss older payments.</p>{{end}}
     {{end}}
     {{if .Unavailable}}
-    <p class="search-status search-unavailable">Search is not available: no base-node GRPC hosts are configured.</p>
+    <p class="search-status search-unavailable">Search is unavailable.</p>
     {{else if .Error}}
     <p class="search-status search-error">{{.Error}}</p>
     {{else if .Result.Found}}
     <div class="search-status search-found">
         {{if .Result.Partial}}<p>One lookup failed. This result may be incomplete.</p>{{end}}
         {{if or .BlockConflict .SpendConflict}}<p role="alert">The live node and the index disagree. Wait for both to synchronize before relying on this result.</p>{{end}}
-        <p>Match found: <strong>{{.Result.Kind}}</strong> ({{.Result.Source}} lookup at {{.Observed.Format "2006-01-02T15:04:05Z"}})</p>
+        <h3>Match found · {{if .Result.PaymentReference}}Payment reference{{else if eq .Result.Kind "kernel"}}Kernel{{else}}Output{{end}}</h3>
+        <p>{{if eq .Result.Source "indexed"}}Local index{{else}}Live node{{end}} · {{.Observed.Format "2006-01-02 15:04:05 UTC"}}</p>
         <table class="metadata" aria-label="Search result">
             <tr><th>Block Height</th><td>{{if .CanLink}}<a href="/blocks/{{.Result.BlockHeight}}">{{.Result.BlockHeight}}</a>{{else if .BlockConflict}}{{.Result.BlockHeight}} (the node and index report different blocks at this height){{else}}{{.Result.BlockHeight}} (live result, outside indexed coverage){{end}}</td></tr>
-            {{if .Result.BlockHash}}<tr><th>Block Hash</th><td>{{.Result.BlockHash}}</td></tr>{{end}}
+            {{if and .Result.BlockHash (not .Result.PaymentReference)}}<tr><th>Block Hash</th><td>{{.Result.BlockHash}}</td></tr>{{end}}
             {{if .Result.Kernel}}
             <tr><th>Kernel Index</th><td>{{.Result.Kernel.Index}}</td></tr>
             <tr><th>Fee (MicroMinotari)</th><td>{{.Result.Kernel.Fee}}</td></tr>
@@ -36,11 +37,26 @@
             <tr><th>Output Type</th><td>{{.Result.Output.OutputType}}</td></tr>
             {{end}}
             {{if .Result.PaymentReference}}
-            {{if .Result.PaymentReference.GetMinedTimestamp}}<tr><th>Mined timestamp (Unix seconds)</th><td>{{.Result.PaymentReference.GetMinedTimestamp}}</td></tr>{{end}}
+            <tr><th>Mined</th><td>{{paymentTime .Result.PaymentReference.GetMinedTimestamp}}</td></tr>
             {{if .Result.PaymentReference.GetIsSpent}}<tr><th>Spent at height</th><td>{{if .SpendLink}}<a href="/blocks/{{.Result.PaymentReference.GetSpentHeight}}">{{.Result.PaymentReference.GetSpentHeight}}</a>{{else if .SpendConflict}}{{.Result.PaymentReference.GetSpentHeight}} (the spending block differs from the index){{else}}{{.Result.PaymentReference.GetSpentHeight}} (live only){{end}}</td></tr>{{end}}
             <tr><th>Spend status</th><td>{{if eq .Result.SpendStatus "spent"}}Spent{{else if eq .Result.SpendStatus "burned"}}Burned{{else if eq .Result.SpendStatus "unspent"}}Unspent according to the live node{{else}}No spend observed in the index. Live status unknown.{{end}}</td></tr>
             {{end}}
         </table>
+        {{with .Result.PaymentReference}}
+        <details class="payment-details">
+            <summary>Output and block details</summary>
+            <dl>
+                <dt>Creation block hash</dt><dd>{{$.Result.BlockHash}}</dd>
+                <dt>Output hash</dt><dd>{{printf "%x" .GetOutputHash}}</dd>
+                <dt>Commitment</dt><dd>{{printf "%x" .GetCommitment}}</dd>
+                <dt>Minimum value promise (MicroMinotari)</dt><dd>{{.GetMinValuePromise}}</dd>
+                {{if .GetIsSpent}}
+                <dt>Spending block hash</dt><dd>{{printf "%x" .GetSpentBlockHash}}</dd>
+                <dt>Spent</dt><dd>{{paymentTime .GetSpentTimestamp}}</dd>
+                {{end}}
+            </dl>
+        </details>
+        {{end}}
     </div>
     {{else if .IndexedOnly}}
     <p class="search-status">No match in the local index. Live lookup is unavailable.</p>
