@@ -245,22 +245,35 @@ func TestTick_CarriesAdjustedDifficultyThrough(t *testing.T) {
 	}
 }
 
-// TestRun_TicksUntilContextCancelled proves Run keeps calling Tick on the configured
-// interval until its context is cancelled, then returns promptly with ctx.Err() - the
-// same graceful-shutdown contract internal/mempoolpoller.Poller.Run already provides.
+// Cancel after completed upserts, including no-ops at an unchanged height.
+// A wall-clock delay can cancel the first write before PostgreSQL commits.
+type cancelAfterUpserts struct {
+	SnapshotUpserter
+	remaining int
+	cancel    context.CancelFunc
+}
+
+func (c *cancelAfterUpserts) UpsertDifficultySnapshot(ctx context.Context, s db.DifficultySnapshot) (bool, error) {
+	inserted, err := c.SnapshotUpserter.UpsertDifficultySnapshot(ctx, s)
+	if err == nil {
+		c.remaining--
+		if c.remaining == 0 {
+			c.cancel()
+		}
+	}
+	return inserted, err
+}
+
 func TestRun_TicksUntilContextCancelled(t *testing.T) {
 	database := openTestDB(t)
-
 	fetcher := &fakeFetcher{rows: []db.CurrentDifficultyRow{{Algo: "RXM", Height: 1000, Difficulty: 111}}}
-	poller := New(fetcher, database)
-
-	ctx, cancel := context.WithCancel(context.Background())
+	const ticks = 3
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	poller := New(fetcher, &cancelAfterUpserts{SnapshotUpserter: database, remaining: ticks, cancel: cancel})
 
 	done := make(chan error, 1)
 	go func() { done <- poller.Run(ctx, 10*time.Millisecond) }()
-
-	time.Sleep(60 * time.Millisecond)
-	cancel()
 
 	select {
 	case err := <-done:
@@ -268,15 +281,14 @@ func TestRun_TicksUntilContextCancelled(t *testing.T) {
 			t.Fatalf("expected Run to return context.Canceled, got %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return within 2s of context cancellation")
+		t.Fatal("Run did not complete three ticks and handle cancellation within 2s")
 	}
 
-	if fetcher.calls == 0 {
-		t.Fatal("expected at least one tick to have run before cancellation")
+	if fetcher.calls != ticks {
+		t.Fatalf("expected %d calls before cancellation, got %d", ticks, fetcher.calls)
 	}
 
-	// Only the first tick should have actually inserted a row (unchanged height on
-	// every subsequent tick), regardless of how many ticks fetcher.calls counted.
+	// Only the first tick at this height should add a row.
 	rows, err := database.LatestDifficultySnapshots(context.Background())
 	if err != nil {
 		t.Fatalf("LatestDifficultySnapshots: %v", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
@@ -277,41 +278,7 @@ func TestTick_UpsertErrorDoesNotBlockOtherAlgos(t *testing.T) {
 	}
 }
 
-// TestRun_TicksUntilContextCancelled proves Run keeps calling Tick on the configured
-// interval until its context is cancelled, then returns promptly with ctx.Err() - the
-// same graceful-shutdown contract internal/difficultypoller.Poller.Run/
-// internal/mempoolpoller.Poller.Run already provide.
-func TestRun_TicksUntilContextCancelled(t *testing.T) {
-	fetcher := &fakeFetcher{}
-	upserter := &fakeSnapshotUpserter{}
-	poller := New(fetcher, upserter)
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	done := make(chan error, 1)
-	go func() { done <- poller.Run(ctx, 10*time.Millisecond) }()
-
-	time.Sleep(60 * time.Millisecond)
-	cancel()
-
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("expected Run to return context.Canceled, got %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return within 2s of context cancellation")
-	}
-
-	if fetcher.calls == 0 {
-		t.Fatal("expected at least one tick to have run before cancellation")
-	}
-}
-
-// A slow or unavailable algorithm can consume several seconds. Each row
-// should describe when that algorithm's response became available.
-func TestTickTimestampsEachSuccessfulResponse(t *testing.T) {
-	start := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+func templatesForAllAlgos() *fakeFetcher {
 	f := &fakeFetcher{resp: map[tari_generated.PowAlgo_PowAlgos]*tari_generated.NewBlockTemplateResponse{}}
 	for _, m := range algoMappings {
 		f.resp[m.RPCAlgo] = &tari_generated.NewBlockTemplateResponse{
@@ -319,6 +286,48 @@ func TestTickTimestampsEachSuccessfulResponse(t *testing.T) {
 			MinerData:        &tari_generated.MinerData{TargetDifficulty: 111, Reward: 5000},
 		}
 	}
+	return f
+}
+
+func TestRun_TicksUntilContextCancelled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fetcher := templatesForAllAlgos()
+		upserter := &fakeSnapshotUpserter{}
+		poller := New(fetcher, upserter)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- poller.Run(ctx, 10*time.Millisecond) }()
+
+		// Virtual time advances only when Run blocks. Expect the immediate
+		// tick and two scheduled ticks before cancellation between polls.
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("expected Run to return context.Canceled, got %v", err)
+			}
+		default:
+			t.Fatal("Run did not stop on cancellation")
+		}
+		for _, m := range algoMappings {
+			if got := fetcher.callsByAlgo[m.RPCAlgo]; got != 3 {
+				t.Errorf("%s fetched %d times, want 3", m.Algo, got)
+			}
+		}
+		if upserter.calls != 3*len(algoMappings) || len(upserter.rows) != len(algoMappings) {
+			t.Fatalf("got %d upserts and %d distinct rows, want three ticks at one height per algorithm", upserter.calls, len(upserter.rows))
+		}
+	})
+}
+
+// A slow or unavailable algorithm can consume several seconds. Each row
+// should describe when that algorithm's response became available.
+func TestTickTimestampsEachSuccessfulResponse(t *testing.T) {
+	start := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	f := templatesForAllAlgos()
 	sink := &fakeSnapshotUpserter{}
 	p := New(f, sink)
 	p.Now = func() time.Time { return start.Add(time.Duration(f.calls) * 4 * time.Second) }
