@@ -50,6 +50,9 @@ var funcs = template.FuncMap{
 	"sub":          func(a, b int) int { return a - b },
 	"humanize":     func(n int64) string { return humanizeInt(n) },
 	"humanizeUint": humanizeUint,
+	"paymentTime": func(seconds uint64) string {
+		return time.Unix(int64(seconds), 0).UTC().Format("2006-01-02 15:04:05 UTC")
+	},
 }
 
 // Server holds the dependencies needed to serve HTTP requests.
