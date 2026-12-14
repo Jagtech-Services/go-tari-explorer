@@ -1,11 +1,5 @@
-// Package poolattr rebuilds the ad-hoc pool-attribution logic originally found in
-// go-tari-grpc-lib's cmd/blockWinners/main.go into structured, reusable data suitable
-// for JSON/HTML template rendering (rather than a fmt.Println CLI report).
-//
-// The rebuild intentionally keeps the same *detection* rules the original CLI used
-// (algo id -> name, coinbase-extra prefix -> pool name) but organizes the prefix
-// matching into a table instead of a chain of if/HasPrefix statements, and returns a
-// typed BlockAttribution instead of printing.
+// Package poolattr interprets miner-supplied coinbase labels and PoW IDs.
+// Both live indexing and historical repairs must use ResolveCoinbases.
 package poolattr
 
 import (
@@ -17,30 +11,30 @@ import (
 
 // PowAlgo mirrors the algo IDs surfaced by tari_generated.ProofOfWork.GetPowAlgo().
 // Values and meaning are taken directly from the original blockWinners CLI:
-// 0 = RandomX merge-mined, 2 = RandomX Tari (RXT), 3 = C29, anything else = SHA3x.
+// 0 = RandomX merge-mined, 1 = SHA3x, 2 = RandomX Tari (RXT), 3 = C29.
 type PowAlgo string
 
 const (
-	PowAlgoRXM   PowAlgo = "RXM"   // RandomX merge-mine
-	PowAlgoRXT   PowAlgo = "RXT"   // RandomX Tari
-	PowAlgoC29   PowAlgo = "C29"   // Cuckaroo29
-	PowAlgoSHA3X PowAlgo = "SHA3X" // SHA3x (also the fallback bucket, matching upstream Tari's "else" convention)
+	PowAlgoRXM     PowAlgo = "RXM" // RandomX merge-mine
+	PowAlgoRXT     PowAlgo = "RXT" // RandomX Tari
+	PowAlgoC29     PowAlgo = "C29" // Cuckaroo29
+	PowAlgoSHA3X   PowAlgo = "SHA3X"
+	PowAlgoUnknown PowAlgo = "UNKNOWN"
 )
 
-// AlgoFromRaw converts the raw uint64 algo id returned by
-// tari_generated.ProofOfWork.GetPowAlgo() into a PowAlgo. Any value other than 0, 2, or
-// 3 is treated as SHA3X, matching the original CLI's fallback ("Sha3x is ID 1, but using
-// it as a catch here.").
+// AlgoFromRaw preserves unknown IDs as unknown so they cannot inflate SHA3X counts.
 func AlgoFromRaw(raw uint64) PowAlgo {
 	switch raw {
 	case 0:
 		return PowAlgoRXM
+	case 1:
+		return PowAlgoSHA3X
 	case 2:
 		return PowAlgoRXT
 	case 3:
 		return PowAlgoC29
 	default:
-		return PowAlgoSHA3X
+		return PowAlgoUnknown
 	}
 }
 
@@ -103,14 +97,6 @@ type ownPoolTag struct {
 	canonicalName string // canonical display name for this own-pool family (see below)
 }
 
-// canonicalName above is not consumed by attributeExtra itself - PoolTag is still set
-// to the truncated raw tag (matching WUF's pre-existing behavior of storing the real
-// per-node tag, not a folded display name), exactly as before this field existed.
-// It exists purely as documentation/cross-reference for
-// internal/analysis.DefaultPoolTagMappings, whose {MatchPrefix, CanonicalName} entries
-// fold these same per-node/per-algo tag families into one display series for the
-// pool-share and algo-breakdown charts - see that variable's doc comment.
-
 // ownPoolTags is the ordered table of own-pool coinbase-extra prefixes, checked before
 // prefixTable in attributeExtra (own-pool status always wins over a third-party-pool
 // match, exactly as the single ourPoolPrefix check did before this table existed).
@@ -151,7 +137,7 @@ type ownPoolTag struct {
 // individually ASCII-printable and happen to be scattered among that garbage.
 //
 // That's how the wrong tagLen=12 guess happened: the OLD code path (the
-// ReasonUnknownTxExtra fallback below, via asciiPrintableOnly) strips non-printable
+// old unknown-tag fallback) strips non-printable
 // bytes and concatenates whatever ASCII-printable bytes remain regardless of position,
 // which is how the corrupted stored value "JagtechE0ARs" (12 chars) ended up in the DB
 // - the real 9-byte tag "JagtechE0" plus the scattered 'A'/'R'/'s' garbage bytes
@@ -288,99 +274,88 @@ func Attribute(height uint64, rawAlgo uint64, hasOutputs, hasCoinbaseOutput, has
 	return attributeExtra(height, algo, txExtra)
 }
 
-// attributeExtra does the actual prefix-table lookup once a non-empty coinbase extra is
-// known to exist. Split out from Attribute for testability against known real-world byte
-// strings without needing to fake the surrounding block/output plumbing.
-//
-// go-crypto-pool's leaf-solo/leaf-direct binaries emit newer coinbase-extra tags in a
-// NUL-delimited wire format: "<base-tag-string><one literal 0x00 byte><4
-// cryptographically-random bytes>". Base tags are always printable ASCII and never
-// contain a literal 0x00 themselves, so the first 0x00 byte in the RAW txExtra (before
-// any printable-filtering) is an exact, unambiguous boundary between the base tag and
-// the random suffix. When present, both the ownPoolTags and prefixTable prefix matches
-// (and the truncation input for ownPoolTags rows that still use a tagLen) run against
-// txExtra[:idx] rather than the full printable-filtered string, since printable
-// filtering could mangle the raw random suffix bytes into something misleading instead
-// of cleanly excluding them. When absent, behavior is completely unchanged from before
-// this convention existed - this is the mandatory backward-compat path for every
-// legacy/third-party tag that predates it.
+// attributeExtra only uses the identified ASCII portion for a display label.
+// A suffix after NUL can be arbitrary bytes. Never delete individual bytes from
+// the label to manufacture an apparently valid name, or split a UTF-8 rune.
+// The original extra remains available on the output row.
 func attributeExtra(height uint64, algo PowAlgo, txExtra []byte) BlockAttribution {
-	raw := printableOnly(txExtra)
-
-	// matchBytes is what prefix matching (both tables) runs against. truncBase is what
-	// tagLen truncation (for ownPoolTags rows that still use one) runs against.
-	var matchBytes []byte
-	var truncBase string
-	var instanceSuffix string
-	if idx := bytes.IndexByte(txExtra, 0); idx >= 0 {
-		matchBytes = txExtra[:idx]
-		truncBase = string(matchBytes) // guaranteed printable ASCII per the wire format
-		suffix := txExtra[idx+1:]
-		if len(suffix) > 8 {
-			suffix = suffix[:8]
-		}
-		instanceSuffix = hex.EncodeToString(suffix)
-	} else {
-		matchBytes = txExtra
-		truncBase = raw // unchanged legacy behavior: truncate the printable-filtered string
-	}
-	matchStr := string(matchBytes)
-
-	for _, opt := range ownPoolTags {
-		if strings.HasPrefix(matchStr, opt.prefix) {
-			tag := truncBase
-			if opt.tagLen > 0 {
-				tag = truncatePoolTag(truncBase, opt.tagLen)
-			}
-			return BlockAttribution{
-				BlockHeight:    height,
-				PowAlgo:        algo,
-				PoolTag:        tag,
-				RawExtra:       raw,
-				IsOwnPool:      true,
-				InstanceSuffix: instanceSuffix,
-			}
-		}
-	}
-
-	for _, kp := range prefixTable {
-		if strings.HasPrefix(matchStr, kp.prefix) {
-			return BlockAttribution{
-				BlockHeight:    height,
-				PowAlgo:        algo,
-				PoolTag:        kp.poolName,
-				RawExtra:       raw,
-				IsOwnPool:      kp.isOwnPool,
-				InstanceSuffix: instanceSuffix,
-			}
-		}
-	}
-
-	// Fallback bucket: extra was present but didn't match anything known. Surface the raw
-	// (printable-filtered) bytes so operators can spot new pools to add to prefixTable,
-	// rather than silently dropping the data the way an unlabeled map key would. PoolTag
-	// uses the stricter ASCII-only filter (applied to the original txExtra bytes, not the
-	// already-printable-filtered raw) since it becomes a real pool_tag value stored in the
-	// database, while RawExtra keeps the broader printableOnly rendering for diagnostics.
-	return BlockAttribution{
-		BlockHeight:    height,
-		PowAlgo:        algo,
-		PoolTag:        asciiPrintableOnly(txExtra),
-		RawExtra:       raw,
-		IsOwnPool:      false,
+	base, suffix, _ := bytes.Cut(txExtra, []byte{0})
+	result := BlockAttribution{
+		BlockHeight: height, PowAlgo: algo, RawExtra: printableOnly(txExtra),
+		InstanceSuffix: hex.EncodeToString(suffix[:min(len(suffix), 8)]),
 		Reason:         ReasonUnknownTxExtra,
-		InstanceSuffix: instanceSuffix,
 	}
+	name := string(base)
+	if own, ok := ownPool(name); ok {
+		if own.tagLen > 0 {
+			name = name[:min(own.tagLen, len(name))]
+		}
+		if validTag(name) {
+			result.PoolTag, result.IsOwnPool, result.Reason = name, true, ReasonOK
+		}
+		return result
+	}
+	for _, kp := range prefixTable {
+		if strings.HasPrefix(name, kp.prefix) {
+			result.PoolTag, result.IsOwnPool, result.Reason = kp.poolName, kp.isOwnPool, ReasonOK
+			return result
+		}
+	}
+	if validTag(name) {
+		result.PoolTag = name
+	}
+	return result
 }
 
-// truncatePoolTag clamps s to at most n bytes, matching the reference CLI's
-// txString[0:12] slice while gracefully handling any real-world extra shorter than n
-// (rather than panicking with an index-out-of-range on a slice bound past len(s)).
-func truncatePoolTag(s string, n int) string {
-	if len(s) < n {
-		return s
+func validTag(name string) bool {
+	for i := 0; i < len(name); i++ {
+		if name[i] < 0x20 || name[i] > 0x7e {
+			return false
+		}
 	}
-	return s[:n]
+	return strings.TrimSpace(name) != ""
+}
+
+func ownPool(tag string) (ownPoolTag, bool) {
+	for _, p := range ownPoolTags {
+		if strings.HasPrefix(tag, p.prefix) || tag == p.canonicalName {
+			return p, true
+		}
+	}
+	return ownPoolTag{}, false
+}
+
+// CanonicalTag folds recognized operator tags, preserving unrelated literal labels.
+// A coinbase label is a self-reported hint, not an authenticated miner identity.
+func CanonicalTag(tag string) string {
+	if p, ok := ownPool(tag); ok {
+		return p.canonicalName
+	}
+	return tag
+}
+
+// ResolveCoinbases uses the same rule for ingestion and historical repairs.
+// A shared tag wins. Distinct tags for the same operator resolve to its family.
+// Conflicting, missing or ambiguous labels leave the block unattributed.
+func ResolveCoinbases(extras [][]byte) string {
+	var resolved string
+	for i, extra := range extras {
+		tag := attributeExtra(0, PowAlgoUnknown, extra).PoolTag
+		if tag == "" {
+			return ""
+		}
+		if i == 0 {
+			resolved = tag
+			continue
+		}
+		if tag != resolved {
+			if CanonicalTag(tag) != CanonicalTag(resolved) {
+				return ""
+			}
+			resolved = CanonicalTag(tag)
+		}
+	}
+	return resolved
 }
 
 // printableOnly strips non-printable runes from raw coinbase-extra bytes, matching the
@@ -388,25 +363,6 @@ func truncatePoolTag(s string, n int) string {
 func printableOnly(b []byte) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsPrint(r) {
-			return r
-		}
-		return -1
-	}, string(b))
-}
-
-// asciiPrintableOnly strips everything outside the printable ASCII range (0x20-0x7E
-// inclusive) from raw coinbase-extra bytes. This is intentionally stricter than
-// printableOnly (which allows any unicode.IsPrint rune, including wide Unicode
-// punctuation, emoji, and combining marks): printableOnly is used for RawExtra, a
-// diagnostic/debug field where broader Unicode is acceptable and even useful for
-// spotting what garbage/binary bytes actually showed up. asciiPrintableOnly is used
-// for the fallback PoolTag label, which becomes a real pool_tag value stored in the
-// database and surfaced/grouped in the UI - it must not admit non-ASCII printable
-// noise from garbage/binary coinbase-extra bytes into what's supposed to be a stable,
-// groupable pool identifier.
-func asciiPrintableOnly(b []byte) string {
-	return strings.Map(func(r rune) rune {
-		if r >= 0x20 && r <= 0x7E {
 			return r
 		}
 		return -1

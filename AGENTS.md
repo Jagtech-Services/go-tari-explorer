@@ -8,8 +8,8 @@ Instructions for AI coding agents (OpenCode, Claude Code, or any `agents.md`-com
 
 ## Project
 
-- **What this repo is:** v1 of a Tari block explorer — indexes blocks from one or more base-node GRPC hosts into Postgres (with pool attribution on each block's coinbase), and serves a minimal server-rendered HTML UI (blocks list + block detail) over that data. Foundational/v1 scope: a working skeleton with real (not stub) core pieces, not the full eventual feature set.
-- **Module path:** `github.com/Snipa22/go-tari-explorer`
+- **What this repo is:** Tari base-layer indexer and explorer. Read README.md and docs/operations.md for the data contract, deployment boundaries and test setup.
+- **Module path:** `github.com/Jagtech-Services/go-tari-explorer`
 - **Depends on:** `go-tari-grpc-lib` (GRPC wrapper/generated protobuf types)
 - **Versioning note:** single-module repo — uses release-please's `release-type: simple`, not monorepo/per-path mode (contrast with `go-tari-tools`, which aggregates multiple binaries and does use per-path versioning).
 
@@ -18,7 +18,7 @@ Instructions for AI coding agents (OpenCode, Claude Code, or any `agents.md`-com
 - `internal/nodeclient` — multi-host base-node GRPC client with basic failover. **Deliberately dials its own `*grpc.ClientConn` per host and calls `tari_generated.NewBaseNodeClient` directly, instead of using go-tari-grpc-lib's `nodeGRPC` package.** `nodeGRPC` holds its connection in an unexported package-level global (`InitNodeGRPC` singleton) which is unsafe for polling multiple hosts concurrently. This is a deliberate design choice, not an oversight — see the doc comment at the top of `nodeclient.go`. If a future go-tari-grpc-lib release exposes a proper per-connection constructor, adopt it and delete this workaround.
 - `internal/poolattr` — structured pool-attribution logic, rebuilt (not ported verbatim) from `go-tari-grpc-lib/cmd/blockWinners/main.go`. Returns a `BlockAttribution` struct instead of printing. Known pool prefixes live in a table (`prefixTable`) — add new pools there, not as another `if`/`HasPrefix` chain.
 - `internal/db` — Postgres access + a small hand-rolled embedded-SQL migration runner (see doc comment in `db.go` for why this isn't golang-migrate yet).
-- `internal/indexer` — walks blocks via `nodeclient`, attributes via `poolattr`, upserts via `db`. Supports one-shot `Backfill` and polling `Follow` modes.
+- `internal/indexer` — walks blocks via `nodeclient`, attributes via `poolattr`, publishes complete ranges through `db.Publish`. Keep unverified legacy rows quarantined. Use `internal/repair` for guarded field changes and `indexer -mode=audit` for local consistency checks.
 - `internal/server` — minimal `net/http` + `html/template` server; HTMX (CDN script tag, no build step) drives the blocks-list "load more" pagination.
 - `internal/config` — env var / CLI flag resolution with local-dev defaults. No hardcoded secrets.
 - `cmd/indexer` — CLI entrypoint for the indexer (`-mode=backfill|follow`).
@@ -27,7 +27,7 @@ Instructions for AI coding agents (OpenCode, Claude Code, or any `agents.md`-com
 ## Commands
 
 - **Build:** `go build ./...`
-- **Test:** `go test ./... -count=1`
+- **Test:** `go test -race -p 1 -count=1 ./...` with the disposable DSNs listed in .github/workflows/ci.yml. Treat integration skips as incomplete verification.
 - **Vet:** `go vet ./...`
 - **Format:** `gofmt -l .` (should return nothing; `gofmt -w .` to fix)
 - **Tidy:** `go mod tidy`

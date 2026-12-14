@@ -28,7 +28,7 @@ import (
 )
 
 func main() {
-	postgresDSN := flag.String("postgres-dsn", config.PostgresDSN(), "Postgres connection string (env: TARI_EXPLORER_POSTGRES_DSN)")
+	postgresDSN := config.PostgresDSNFlag(flag.CommandLine)
 	pollInterval := flag.Duration("poll-interval", config.DifficultyPollInterval(), "How often to check `blocks` for a per-algo height advance and upsert a new difficulty_snapshots row (env: TARI_EXPLORER_DIFFICULTY_POLL_INTERVAL)")
 	flag.Parse()
 

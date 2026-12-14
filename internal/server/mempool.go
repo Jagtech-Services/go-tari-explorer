@@ -1,14 +1,4 @@
-// Live mempool HTTP routes: GET /mempool (the current pending-transaction list plus
-// aggregate stats, fetched fresh per request from the configured base node - see
-// internal/nodeclient.Client.GetMempoolTransactions/GetMempoolStats) and GET
-// /mempool/history plus its companion GET /mempool/history.png (a server-rendered PNG
-// chart of unconfirmed_txs/unconfirmed_weight over time, sourced from the
-// mempool_snapshots table internal/mempoolpoller populates - see internal/db's
-// ListMempoolSnapshots). The history page/PNG pair follows the exact same
-// data-query-handler + companion-PNG-render-handler split internal/server/analysis.go
-// already uses (e.g. handleAnalysisDifficulty + handleAnalysisDifficultyPNG), just
-// without that package's height-bucketing: mempool_snapshots is already one row per
-// poll tick, so there's nothing to bucket.
+// Live mempool results and bounded history from local aggregate snapshots.
 package server
 
 import (
@@ -16,6 +6,8 @@ import (
 	"html/template"
 	"log"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,7 +29,7 @@ type mempoolStatsView struct {
 
 // UnconfirmedWeightDisplay formats UnconfirmedWeight with comma thousands-separators.
 func (v mempoolStatsView) UnconfirmedWeightDisplay() string {
-	return humanizeInt(int64(v.UnconfirmedWeight))
+	return groupDigits(strconv.FormatUint(v.UnconfirmedWeight, 10))
 }
 
 func newMempoolStatsView(stats *tari_generated.MempoolStatsResponse) mempoolStatsView {
@@ -73,8 +65,12 @@ func toMempoolTxViews(txs []*tari_generated.Transaction) []mempoolTxView {
 		kernels := body.GetKernels()
 
 		var totalFee uint64
+		var overflow bool
 		var excessSig string
 		for k, kernel := range kernels {
+			if ^uint64(0)-totalFee < kernel.GetFee() {
+				overflow = true
+			}
 			totalFee += kernel.GetFee()
 			if k == 0 {
 				if sig := kernel.GetExcessSig(); sig != nil {
@@ -83,10 +79,14 @@ func toMempoolTxViews(txs []*tari_generated.Transaction) []mempoolTxView {
 			}
 		}
 
+		fee := formatMicroMinotari(totalFee)
+		if overflow {
+			fee = "n/a"
+		}
 		out[i] = mempoolTxView{
 			ExcessSigHex:   excessSig,
 			ExcessSigShort: truncateHex(excessSig),
-			FeeXTM:         formatMicroMinotari(totalFee),
+			FeeXTM:         fee,
 			InputCount:     len(body.GetInputs()),
 			OutputCount:    len(body.GetOutputs()),
 			KernelCount:    len(kernels),
@@ -158,136 +158,111 @@ func (s *Server) handleMempool(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// mempoolHistoryParams is the parsed/defaulted from/to query-param pair shared by
-// handleMempoolHistory and its companion handleMempoolHistoryPNG, matching
-// analysisParams' role for the /analysis/* pages. Both are optional - nil means
-// unbounded on that side, passed straight through to db.ListMempoolSnapshots.
-//
-// Values are parsed as RFC3339 timestamps (e.g. "2026-08-24T00:00:00Z"), chosen over
-// raw Unix timestamps for human-readability in a hand-edited/bookmarked query string -
-// this is a read-only reporting page in the same spirit as /analysis/*, so a
-// copy-pasteable, human-readable param was preferred over a marginally terser one. A
-// malformed value is silently treated as absent (falls back to unbounded on that
-// side) rather than a 400, matching parseAnalysisParams' "bad param degrades
-// gracefully" philosophy for this same class of read-only reporting page.
-type mempoolHistoryParams struct {
-	From *time.Time
-	To   *time.Time
-}
+const (
+	defaultHistoryWindow = 15 * time.Minute
+	maxHistoryWindow     = 24 * time.Hour
+)
 
-// String renders the params back into a query string, used to build the HTML page's
-// <img src="...png?..."> consistently - same rationale as analysisParams.String().
-func (p mempoolHistoryParams) String() string {
-	var parts []string
-	if p.From != nil {
-		parts = append(parts, "from="+p.From.UTC().Format(time.RFC3339))
-	}
-	if p.To != nil {
-		parts = append(parts, "to="+p.To.UTC().Format(time.RFC3339))
-	}
-	return strings.Join(parts, "&")
-}
+type mempoolHistoryParams struct{ From, To time.Time }
 
-// parseMempoolHistoryParams reads from/to from the request's query string per
-// mempoolHistoryParams' doc comment.
-func parseMempoolHistoryParams(r *http.Request) mempoolHistoryParams {
-	q := r.URL.Query()
+// A single explicit bound requests a short window adjacent to that bound.
+// PostgreSQL stores timestamp precision to the microsecond.
+func parseMempoolHistoryParams(r *http.Request, now time.Time) (mempoolHistoryParams, error) {
 	var p mempoolHistoryParams
-	if v := q.Get("from"); v != "" {
-		if t, err := time.Parse(time.RFC3339, v); err == nil {
-			p.From = &t
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		return p, fmt.Errorf("invalid query parameters")
+	}
+	for _, v := range []struct {
+		name  string
+		value *time.Time
+	}{{"from", &p.From}, {"to", &p.To}} {
+		if !q.Has(v.name) {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339Nano, q.Get(v.name))
+		if err != nil || len(q[v.name]) != 1 || t.Year() < 1 || t.Year() > 9999 || t.Nanosecond()%1000 != 0 {
+			return p, fmt.Errorf("use one RFC3339 timestamp with up to six fractional digits for %s", v.name)
+		}
+		*v.value = t.UTC()
+	}
+	if !q.Has("to") {
+		p.To = now.UTC().Truncate(time.Microsecond)
+		if q.Has("from") {
+			p.To = p.From.Add(defaultHistoryWindow)
 		}
 	}
-	if v := q.Get("to"); v != "" {
-		if t, err := time.Parse(time.RFC3339, v); err == nil {
-			p.To = &t
-		}
+	if !q.Has("from") {
+		p.From = p.To.Add(-defaultHistoryWindow)
 	}
-	return p
+	if p.To.Before(p.From) || p.To.Sub(p.From) > maxHistoryWindow || p.From.Year() < 1 || p.To.Year() > 9999 {
+		return p, fmt.Errorf("choose a chronological interval of at most 24 hours")
+	}
+	return p, nil
 }
 
-// mempoolHistoryImgSrc builds the `<img src>` value for /mempool/history.png given the
-// current request's params, as a template.URL for the same reason imgSrc (in
-// analysis.go) is - so html/template's contextual autoescaper leaves the query-string
-// separators (&, =) literal.
-func mempoolHistoryImgSrc(p mempoolHistoryParams) template.URL {
-	if qs := p.String(); qs != "" {
-		return template.URL("/mempool/history.png?" + qs)
+var mempoolHistorySeriesOrder = []string{"Unconfirmed transactions", "Unconfirmed weight", "Reorg transactions"}
+
+func mempoolSnapshotPoints(rows []db.MempoolSnapshot) []chartrender.Point {
+	points := make([]chartrender.Point, len(rows))
+	if len(rows) == 0 {
+		return points
 	}
-	return template.URL("/mempool/history.png")
-}
-
-// handleMempoolHistory serves GET /mempool/history: the HTML page embedding the
-// unconfirmed_txs/unconfirmed_weight-over-time PNG chart (see handleMempoolHistoryPNG)
-// as an <img> tag, following the exact same page/PNG split as e.g.
-// handleAnalysisDifficulty/handleAnalysisDifficultyPNG.
-func (s *Server) handleMempoolHistory(w http.ResponseWriter, r *http.Request) {
-	p := parseMempoolHistoryParams(r)
-	data := struct {
-		ImgSrc template.URL
-	}{ImgSrc: mempoolHistoryImgSrc(p)}
-	if err := s.mempoolHistoryTmpl.Execute(w, data); err != nil {
-		log.Printf("server: render mempool history: %v", err)
-	}
-}
-
-// mempoolHistorySeriesOrder is the fixed series order/legend for the mempool-history
-// line chart: pending transaction count and total unconfirmed weight, plotted
-// together against the same time axis (see handleMempoolHistoryPNG). The two series
-// share a y-axis despite having very different natural scales (a transaction count in
-// the tens/hundreds vs. a byte-ish weight figure that can run much higher) - the same
-// simplification internal/chartrender.LineChart's existing multi-series support
-// already implies for any multi-series caller; a dual-y-axis chart would be a bigger
-// feature than this task calls for.
-var mempoolHistorySeriesOrder = []string{"unconfirmed txs", "unconfirmed weight"}
-
-// mempoolSnapshotPoints adapts db.ListMempoolSnapshots' result into
-// chartrender.Points for mempoolHistorySeriesOrder, one point per snapshot row, X
-// being the snapshot's Unix timestamp (seconds).
-func mempoolSnapshotPoints(snapshots []db.MempoolSnapshot) []chartrender.Point {
-	points := make([]chartrender.Point, len(snapshots))
-	for i, snap := range snapshots {
-		points[i] = chartrender.Point{
-			X: float64(snap.SnapshotTime.Unix()),
-			Series: map[string]float64{
-				"unconfirmed txs":    float64(snap.UnconfirmedTxs),
-				"unconfirmed weight": float64(snap.UnconfirmedWeight),
-			},
-		}
+	// Plot elapsed microseconds. Keeping large epoch timestamps out of the
+	// float64 coordinate preserves subsecond spacing over the whole window.
+	start := rows[0].SnapshotTime
+	for i, row := range rows {
+		points[i] = chartrender.Point{X: float64(row.SnapshotTime.Sub(start).Microseconds()), Series: map[string]float64{
+			mempoolHistorySeriesOrder[0]: float64(row.UnconfirmedTxs),
+			mempoolHistorySeriesOrder[1]: float64(row.UnconfirmedWeight),
+			mempoolHistorySeriesOrder[2]: float64(row.ReorgTxs),
+		}}
 	}
 	return points
 }
 
-// mempoolHistoryMinSnapshotsForChart is the minimum number of mempool_snapshots rows
-// needed to draw a meaningful line chart. A single point has no line to draw at all,
-// and internal/chartrender.LineChart's own "no points" guard only rejects zero, not
-// one - so this handler applies its own slightly stricter floor and falls back to
-// chartrender.PlaceholderPNG below it, rather than rendering a degenerate one-point
-// "chart" that's more confusing than informative.
-const mempoolHistoryMinSnapshotsForChart = 2
-
-// handleMempoolHistoryPNG serves GET /mempool/history.png: the PNG chart companion to
-// handleMempoolHistory, sourcing mempool_snapshots rows (see internal/mempoolpoller,
-// which populates that table on a poll interval) in the optional [from, to] range and
-// rendering them as a two-series line chart. Never 500s on a data-availability
-// problem: too few snapshots to plot (0 or 1) renders chartrender.PlaceholderPNG
-// instead of erroring - only an actual Postgres query failure is a 500.
-func (s *Server) handleMempoolHistoryPNG(w http.ResponseWriter, r *http.Request) {
-	p := parseMempoolHistoryParams(r)
-	snapshots, err := s.DB.ListMempoolSnapshots(r.Context(), p.From, p.To)
+func (s *Server) handleMempoolHistory(w http.ResponseWriter, r *http.Request) {
+	p, err := parseMempoolHistoryParams(r, time.Now())
 	if err != nil {
-		log.Printf("server: mempool history png: list snapshots: %v", err)
-		http.Error(w, "failed to load mempool history", http.StatusInternalServerError)
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-
-	if len(snapshots) < mempoolHistoryMinSnapshotsForChart {
-		png, err := chartrender.PlaceholderPNG()
-		writePNG(w, png, err, "mempool history png (insufficient data)")
+	rows, err := s.DB.ListMempoolSnapshotsLimited(r.Context(), &p.From, &p.To, chartrender.MaxPoints+1)
+	if err != nil {
+		log.Printf("server: mempool history: %v", err)
+		http.Error(w, "Unable to load mempool history", http.StatusInternalServerError)
 		return
 	}
+	if len(rows) > chartrender.MaxPoints {
+		http.Error(w, fmt.Sprintf("Select a narrower interval with at most %d snapshots", chartrender.MaxPoints), http.StatusBadRequest)
+		return
+	}
+	from, to := p.From.Format(time.RFC3339Nano), p.To.Format(time.RFC3339Nano)
+	points := mempoolSnapshotPoints(rows)
+	format := func(x float64) string {
+		at := rows[0].SnapshotTime.UTC().Add(time.Duration(x) * time.Microsecond)
+		return at.Format("15:04:05.999999")
+	}
+	chart, err := chartrender.LinePanelChart(points, mempoolHistorySeriesOrder, "Mempool history · "+from+" — "+to, "Observation time (UTC)", format)
+	if err != nil {
+		log.Printf("server: render mempool: %v", err)
+		http.Error(w, "Unable to render mempool history", http.StatusInternalServerError)
+		return
+	}
+	if strings.HasSuffix(r.URL.Path, ".png") {
+		writePNG(w, chart)
+		return
+	}
+	data := struct {
+		ImgSrc   template.URL
+		From, To string
+		Rows     []db.MempoolSnapshot
+	}{embeddedPNG(chart), from, to, rows}
+	if err := s.mempoolHistoryTmpl.Execute(w, data); err != nil {
+		log.Printf("server: mempool history: %v", err)
+	}
+}
 
-	points := mempoolSnapshotPoints(snapshots)
-	png, err := chartrender.LineChart(points, mempoolHistorySeriesOrder, "Mempool History", "time (unix seconds)", "count / weight")
-	writePNG(w, png, err, "mempool history png")
+func (s *Server) handleMempoolHistoryPNG(w http.ResponseWriter, r *http.Request) {
+	s.handleMempoolHistory(w, r)
 }

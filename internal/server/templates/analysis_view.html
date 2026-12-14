@@ -1,50 +1,53 @@
+{{define "title"}}{{.Title}} · Tari explorer{{end}}
 {{define "content"}}
 <h2>{{.Title}}</h2>
-<nav><a href="/analysis">&laquo; Analysis</a>{{if eq .Title "Pool Share"}} | <a href="/analysis/pool-algo-breakdown">Pool Algo Breakdown &raquo;</a>{{end}}{{if eq .Title "Rewards by Algo"}} | <a href="/analysis/rewards-by-pool">Rewards by Pool &raquo;</a>{{end}}{{if eq .Title "Rewards by Pool"}} | <a href="/analysis/rewards-by-algo">Rewards by Algo &raquo;</a>{{end}}</nav>
-<form method="get" style="margin: 1rem 0; color:#999;">
-    <label>Bucket size <input type="number" name="bucket_size" value="{{.Params.BucketSize}}" min="1" style="width:8rem;"></label>
-    <label>From <input type="number" name="from" value="{{.Params.From}}" min="0" style="width:10rem;"></label>
-    <label>To <input type="number" name="to" value="{{.Params.To}}" min="0" style="width:10rem;"></label>
-    {{if .PoolField}}
-    {{$pool := .Pool}}
-    <label>Pool <select name="pool" style="width:10rem;">
-        {{range .PoolOptions}}
-        <option value="{{.}}" {{if eq . $pool}}selected{{end}}>{{.}}</option>
-        {{end}}
-    </select></label>
+<nav><a href="/analysis">All reports</a>{{if eq .Title "Pool Share"}} · <a href="/analysis/pool-algo-breakdown">Pool algo breakdown</a>{{end}}{{if .Rewards}} · <a href="/analysis/rewards-by-algo">Rewards by algo</a> · <a href="/analysis/rewards-by-pool">Rewards by pool</a>{{end}}</nav>
+<p role="status">Index {{.IndexStatus}}{{if .Index.Initialized}} · heights {{.Index.Start}} to {{.Index.Height}} · revision {{.Index.Revision}}{{end}}</p>
+<form class="search-form" method="get" style="display:flex;flex-wrap:wrap;gap:1rem;align-items:center">
+    <label>Bucket size <input required type="number" name="bucket_size" value="{{.Params.BucketSize}}" min="1" style="width:8rem"></label>
+    <label>From <input required type="number" name="from" value="{{.Params.From}}" min="0" style="width:10rem"></label>
+    <label>To <input required type="number" name="to" value="{{.Params.To}}" min="0" style="width:10rem"></label>
+    {{if .Pool}}
+    <label>Pool <input required name="pool" value="{{.Pool}}" list="pools"></label>
+    <datalist id="pools">{{range .PoolOptions}}<option value="{{.}}">{{.}}</option>{{end}}</datalist>
     {{end}}
     <button type="submit">Update</button>
 </form>
-{{if .Error}}
-<p style="color:#ff8080;">Failed to load chart: {{.Error}}</p>
-{{else}}
-{{if .Summary}}
+<p>Choose up to 500,000 heights and 1,000 buckets. Bounds include both endpoints. Only indexed blocks in the selected range contribute. The first and last buckets may be partial.</p>
+{{if .Difficulty}}
+<p>Each panel shows the mean of known raw targets for one algorithm on its own scale. Gaps and n/a indicate no observed value.</p>
+{{else if .Rewards}}
+<p>Rewards include the subsidy and fees. If a reward is unknown, the affected total is n/a and the entire stack is omitted for that bucket.</p>
+{{else if .Pool}}
+<p>Enter a canonical pool name, a tag as listed in pool share or unknown for unattributed blocks. Attribution is inferred from miner-supplied tags.</p>
+{{end}}
+{{if .Summary}}<p>The chart shows median seconds between each block and its linked predecessor. The predecessor may be outside the selected range. A missing or mismatched predecessor contributes no sample.</p>{{end}}
+{{if .Table.Rows}}
+{{with .Summary}}
 <div class="stat-grid">
-    <div class="stat-card"><div class="label">Mean (s)</div><div class="value">{{.Summary.Mean}}</div></div>
-    <div class="stat-card"><div class="label">Median (s)</div><div class="value">{{.Summary.Median}}</div></div>
-    <div class="stat-card"><div class="label">StdDev (s)</div><div class="value">{{.Summary.StdDev}}</div></div>
-    <div class="stat-card"><div class="label">Max (s)</div><div class="value">{{.Summary.Max}}</div></div>
-    <div class="stat-card"><div class="label">Samples</div><div class="value">{{.Summary.SampleCount}}</div></div>
+    <div class="stat-card"><div class="label">Mean (s)</div><div class="value">{{.Mean}}</div></div>
+    <div class="stat-card"><div class="label">Median (s)</div><div class="value">{{.Median}}</div></div>
+    <div class="stat-card"><div class="label">Sample standard deviation (s)</div><div class="value">{{.StdDev}}</div></div>
+    <div class="stat-card"><div class="label">Maximum (s)</div><div class="value">{{.Max}}</div></div>
+    <div class="stat-card"><div class="label">Samples</div><div class="value">{{.SampleCount}}</div></div>
 </div>
 {{end}}
-{{if .Difficulty}}
-<p style="color:#888;">Difficulty is used as a hashrate proxy - see doc comment on db.DifficultyBucketRow for why a literal hashrate figure isn't derivable from indexed data alone.</p>
-{{end}}
-{{if .PoolField}}
-<p style="color:#888;">Algo breakdown for the merged pool series named above (see internal/analysis.DefaultPoolTagMappings for the tag-family -> canonical-name mapping this pulls from).</p>
-{{end}}
-<img src="{{.ImgSrc}}" alt="{{.Title}} chart" style="max-width:100%;">
-{{if .Table}}
+<p><a href="#values">Skip to values</a> · Scroll horizontally to see the full chart on small screens.</p>
+<div role="region" aria-label="Chart" tabindex="0" style="overflow:auto">
+    <img src="{{.ImgSrc}}" alt="{{.Title}} by bucket start height. Values are listed below." style="display:block;width:100%;max-width:1168px;min-width:880px">
+</div>
+<div id="values" role="region" aria-label="Bucket values" tabindex="0" style="overflow:auto;max-height:32rem">
 <table>
-    <thead>
-    <tr>{{range .Table.Columns}}<th>{{.}}</th>{{end}}</tr>
-    </thead>
+    <caption>{{.Title}} by bucket start height. Buckets without indexed blocks are excluded from the table.</caption>
+    <thead><tr>{{range .Table.Columns}}<th scope="col">{{.}}</th>{{end}}</tr></thead>
     <tbody>
     {{range .Table.Rows}}
-    <tr><td>{{.Height}}</td>{{range .Values}}<td>{{.}}</td>{{end}}</tr>
+    <tr><th scope="row">{{.Height}}</th>{{range .Values}}<td>{{.}}</td>{{end}}</tr>
     {{end}}
     </tbody>
 </table>
-{{end}}
+</div>
+{{else}}
+<p role="status">No matching blocks in this range.</p>
 {{end}}
 {{end}}

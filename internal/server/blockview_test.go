@@ -22,7 +22,7 @@ func TestBlockView_AdjustedDifficultyDisplay_Nil(t *testing.T) {
 // adjusted_difficulty renders with the same comma-grouped formatting every other
 // difficulty display on this page uses.
 func TestBlockView_AdjustedDifficultyDisplay_RealValue(t *testing.T) {
-	adjusted := int64(1_234_567)
+	adjusted := uint64(1_234_567)
 	v := blockView{db.Block{AdjustedDifficulty: &adjusted}}
 	if got := v.AdjustedDifficultyDisplay(); got != "1,234,567" {
 		t.Errorf("AdjustedDifficultyDisplay() = %q, want %q", got, "1,234,567")
@@ -30,10 +30,10 @@ func TestBlockView_AdjustedDifficultyDisplay_RealValue(t *testing.T) {
 }
 
 // TestBlockView_AdjustedDifficultyDisplay_ZeroIsDistinctFromNil proves a real captured
-// 0 (a non-nil pointer to int64(0)) renders as the humanized "0", not the "not yet
+// 0 (a non-nil pointer to uint64(0)) renders as the humanized "0", not the "not yet
 // captured" placeholder - the two states must stay distinguishable through display.
 func TestBlockView_AdjustedDifficultyDisplay_ZeroIsDistinctFromNil(t *testing.T) {
-	zero := int64(0)
+	zero := uint64(0)
 	v := blockView{db.Block{AdjustedDifficulty: &zero}}
 	if got := v.AdjustedDifficultyDisplay(); got != "0" {
 		t.Errorf("AdjustedDifficultyDisplay() = %q, want %q (a real captured 0 must not look like \"not yet captured\")", got, "0")
@@ -57,7 +57,7 @@ func TestBlockView_AchievedDifficultyDisplay_Nil(t *testing.T) {
 // achieved_difficulty renders with the same comma-grouped formatting every other
 // difficulty display on this page uses.
 func TestBlockView_AchievedDifficultyDisplay_RealValue(t *testing.T) {
-	achieved := int64(193_350)
+	achieved := uint64(193_350)
 	v := blockView{db.Block{AchievedDifficulty: &achieved}}
 	if got := v.AchievedDifficultyDisplay(); got != "193,350" {
 		t.Errorf("AchievedDifficultyDisplay() = %q, want %q", got, "193,350")
@@ -65,10 +65,10 @@ func TestBlockView_AchievedDifficultyDisplay_RealValue(t *testing.T) {
 }
 
 // TestBlockView_AchievedDifficultyDisplay_ZeroIsDistinctFromNil proves a real captured
-// 0 (a non-nil pointer to int64(0)) renders as the humanized "0", not the "not yet
+// 0 (a non-nil pointer to uint64(0)) renders as the humanized "0", not the "not yet
 // captured" placeholder - the two states must stay distinguishable through display.
 func TestBlockView_AchievedDifficultyDisplay_ZeroIsDistinctFromNil(t *testing.T) {
-	zero := int64(0)
+	zero := uint64(0)
 	v := blockView{db.Block{AchievedDifficulty: &zero}}
 	if got := v.AchievedDifficultyDisplay(); got != "0" {
 		t.Errorf("AchievedDifficultyDisplay() = %q, want %q (a real captured 0 must not look like \"not yet captured\")", got, "0")

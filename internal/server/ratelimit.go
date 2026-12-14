@@ -167,10 +167,15 @@ func resolveClientIP(r *http.Request) string {
 }
 
 // rateLimitMiddleware wraps next with per-IP rate limiting, responding 429 with a
-// short plain-text body (never a 500) once an IP exceeds its token bucket.
+// JSON API error or a short text message once an IP exceeds its token bucket.
 func (l *ipRateLimiter) rateLimitMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !l.allow(resolveClientIP(r)) {
+			w.Header().Set("Retry-After", "1")
+			if strings.HasPrefix(r.URL.Path, "/api/") {
+				writeJSONError(w, http.StatusTooManyRequests, "rate limit exceeded")
+				return
+			}
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = w.Write([]byte("rate limit exceeded - please slow down and try again shortly\n"))

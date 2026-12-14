@@ -8,6 +8,7 @@
 package server
 
 import (
+	"context"
 	"embed"
 	"errors"
 	"fmt"
@@ -25,6 +26,7 @@ import (
 	"github.com/Jagtech-Services/go-tari-explorer/internal/analysis"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/nodeclient"
+	"github.com/Jagtech-Services/go-tari-explorer/internal/poolattr"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/poolstats"
 	"github.com/Jagtech-Services/go-tari-explorer/internal/txsearch"
 )
@@ -47,9 +49,10 @@ const microMinotariPerXTM = 1_000_000
 
 // funcs is the html/template FuncMap shared by every parsed template.
 var funcs = template.FuncMap{
+	"indexStatus":  indexStatus,
 	"sub":          func(a, b int) int { return a - b },
 	"humanize":     func(n int64) string { return humanizeInt(n) },
-	"humanizeUint": func(n uint64) string { return humanizeInt(int64(n)) },
+	"humanizeUint": humanizeUint,
 }
 
 // Server holds the dependencies needed to serve HTTP requests.
@@ -188,25 +191,15 @@ func New(database *db.DB, poolStatsProvider poolstats.PoolStatsProvider, poolSta
 // left unwrapped, mirroring /analysis/*'s own precedent.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /", s.searchRateLimiter.rateLimitMiddleware(s.handleBlocksList))
+	mux.HandleFunc("GET /{$}", s.searchRateLimiter.rateLimitMiddleware(s.handleBlocksList))
 	mux.HandleFunc("GET /blocks/partial", s.handleBlocksPartial)
 	mux.HandleFunc("GET /blocks/{height}", s.handleBlockDetail)
 	mux.HandleFunc("GET /pool-stats", s.handlePoolStats)
 	mux.HandleFunc("GET /analysis", s.handleAnalysisIndex)
-	mux.HandleFunc("GET /analysis/algo-distribution", s.handleAnalysisAlgoDistribution)
-	mux.HandleFunc("GET /analysis/pool-share", s.handleAnalysisPoolShare)
-	mux.HandleFunc("GET /analysis/pool-algo-breakdown", s.handleAnalysisPoolAlgoBreakdown)
-	mux.HandleFunc("GET /analysis/block-time", s.handleAnalysisBlockTime)
-	mux.HandleFunc("GET /analysis/difficulty", s.handleAnalysisDifficulty)
-	mux.HandleFunc("GET /analysis/rewards-by-algo", s.handleAnalysisRewardsByAlgo)
-	mux.HandleFunc("GET /analysis/rewards-by-pool", s.handleAnalysisRewardsByPool)
-	mux.HandleFunc("GET /analysis/algo-distribution.png", s.handleAnalysisAlgoDistributionPNG)
-	mux.HandleFunc("GET /analysis/pool-share.png", s.handleAnalysisPoolSharePNG)
-	mux.HandleFunc("GET /analysis/pool-algo-breakdown.png", s.handleAnalysisPoolAlgoBreakdownPNG)
-	mux.HandleFunc("GET /analysis/block-time.png", s.handleAnalysisBlockTimePNG)
-	mux.HandleFunc("GET /analysis/difficulty.png", s.handleAnalysisDifficultyPNG)
-	mux.HandleFunc("GET /analysis/rewards-by-algo.png", s.handleAnalysisRewardsByAlgoPNG)
-	mux.HandleFunc("GET /analysis/rewards-by-pool.png", s.handleAnalysisRewardsByPoolPNG)
+	for _, name := range []string{"algo-distribution", "pool-share", "pool-algo-breakdown", "block-time", "difficulty", "rewards-by-algo", "rewards-by-pool"} {
+		mux.HandleFunc("GET /analysis/"+name, s.handleAnalysisChart)
+		mux.HandleFunc("GET /analysis/"+name+".png", s.handleAnalysisChart)
+	}
 	mux.HandleFunc("GET /search", s.searchRateLimiter.rateLimitMiddleware(s.handleSearch))
 	mux.HandleFunc("GET /tx-state", s.searchRateLimiter.rateLimitMiddleware(s.handleTxState))
 	mux.HandleFunc("GET /mempool", s.searchRateLimiter.rateLimitMiddleware(s.handleMempool))
@@ -239,7 +232,10 @@ func (s *Server) Handler() http.Handler {
 	// /api/* route above; /api/docs serves a minimal Swagger UI page pointed at it.
 	mux.HandleFunc("GET /api/spec", s.handleAPISpec)
 	mux.HandleFunc("GET /api/docs", s.handleAPIDocs)
-	return mux
+	mux.HandleFunc("GET /api/ready", s.handleReady)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
+	mux.HandleFunc("GET /api/", func(w http.ResponseWriter, r *http.Request) { writeJSONError(w, 404, "unknown API endpoint") })
+	return s.withCoverage(mux)
 }
 
 // blockView adapts db.Block for template rendering (human-friendly timestamp, pool
@@ -252,6 +248,18 @@ func (b blockView) TimeString() string {
 	return time.Unix(b.Timestamp, 0).UTC().Format("2006-01-02 15:04:05 UTC")
 }
 
+func (b blockView) RawTarget() string {
+	if b.Difficulty == 0 {
+		return "not yet captured"
+	}
+	return humanizeUint(b.Difficulty)
+}
+func (b blockView) RewardDisplay() string {
+	if b.RewardMicroMinotari == 0 {
+		return "not yet captured"
+	}
+	return formatMicroMinotari(b.RewardMicroMinotari)
+}
 func (b blockView) PoolDisplay() string {
 	if b.PoolTag == nil || *b.PoolTag == "" {
 		return "unknown"
@@ -263,7 +271,11 @@ func (b blockView) PoolCSSClass() string {
 	if b.PoolTag == nil || *b.PoolTag == "" {
 		return "pool-unknown"
 	}
-	return "pool-own"
+	switch poolattr.CanonicalTag(*b.PoolTag) {
+	case "Jagtech", "SupportXTM":
+		return "pool-own"
+	}
+	return "pool-external"
 }
 
 // AdjustedDifficultyDisplay renders b.AdjustedDifficulty (the TIP-RFC-MT-0004
@@ -278,7 +290,7 @@ func (b blockView) AdjustedDifficultyDisplay() string {
 	if b.AdjustedDifficulty == nil {
 		return "not yet captured"
 	}
-	return humanizeInt(*b.AdjustedDifficulty)
+	return humanizeUint(*b.AdjustedDifficulty)
 }
 
 // AchievedDifficultyDisplay renders b.AchievedDifficulty (the REAL proof-of-work
@@ -294,7 +306,7 @@ func (b blockView) AchievedDifficultyDisplay() string {
 	if b.AchievedDifficulty == nil {
 		return "not yet captured"
 	}
-	return humanizeInt(*b.AchievedDifficulty)
+	return humanizeUint(*b.AchievedDifficulty)
 }
 
 func toBlockViews(blocks []db.Block) []blockView {
@@ -379,22 +391,26 @@ func newAlgoGlanceRows(algos []db.AlgoCountRow, templateSnapshots []db.TemplateD
 	for _, algo := range analysis.AlgoOrder {
 		row := algoGlanceRow{
 			Algo:                               algo,
-			AvgDifficultyDisplay:               humanizeFloat(0, 2),
-			CurrentDifficultyDisplay:           humanizeInt(0),
+			AvgDifficultyDisplay:               "—",
+			CurrentDifficultyDisplay:           "—",
 			LastMinedDifficultyDisplay:         "—",
 			LastMinedAdjustedDifficultyDisplay: "—",
 		}
 		if a, ok := countByAlgo[algo]; ok {
 			row.Count = a.Count
-			row.AvgDifficultyDisplay = humanizeFloat(a.AvgDifficulty, 2)
+			if a.AvgDifficulty > 0 {
+				row.AvgDifficultyDisplay = humanizeFloat(a.AvgDifficulty, 2)
+			}
 		}
 		if s, ok := diffByAlgo[algo]; ok {
-			row.CurrentDifficultyDisplay = humanizeInt(s.TargetDifficulty)
+			row.CurrentDifficultyDisplay = humanizeUint(s.TargetDifficulty)
 		}
 		if lm, ok := lastMinedByAlgo[algo]; ok {
-			row.LastMinedDifficultyDisplay = humanizeInt(lm.Difficulty)
+			if lm.Difficulty > 0 {
+				row.LastMinedDifficultyDisplay = humanizeUint(lm.Difficulty)
+			}
 			if lm.AdjustedDifficulty != nil {
-				row.LastMinedAdjustedDifficultyDisplay = humanizeInt(*lm.AdjustedDifficulty)
+				row.LastMinedAdjustedDifficultyDisplay = humanizeUint(*lm.AdjustedDifficulty)
 			}
 		}
 		row.CountDisplay = humanizeInt(row.Count)
@@ -422,21 +438,32 @@ func newAlgoGlanceRows(algos []db.AlgoCountRow, templateSnapshots []db.TemplateD
 // or an unconfigured/failing s.Node is not reason enough to 500 a page whose main
 // content (the blocks table) loaded fine.
 func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
-	blocks, err := s.DB.ListBlocks(r.Context(), math.MaxInt64, PageSize)
+	before := int64(math.MaxInt64)
+	if raw := r.URL.Query().Get("before"); raw != "" {
+		val, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || val < 0 {
+			http.Error(w, "invalid before parameter", 400)
+			return
+		}
+		before = val
+	}
+	blocks, err := s.DB.ListBlocks(r.Context(), before, PageSize+1)
 	if err != nil {
 		http.Error(w, "failed to load blocks", http.StatusInternalServerError)
 		log.Printf("server: list blocks: %v", err)
 		return
 	}
 
+	page := paginate(blocks)
 	data := struct {
-		Blocks            []blockView
+		Blocks            blockPage
+		State             db.ChainState
 		RecentStats       recentBlocksStatsView
 		RecentStatsError  string
 		MempoolStats      *mempoolStatsView
 		MempoolStatsError string
 		AlgoGlance        []algoGlanceRow
-	}{Blocks: toBlockViews(blocks)}
+	}{Blocks: page, State: requestState(r)}
 
 	recentStats, err := s.DB.RecentBlocksStats(r.Context(), recentBlocksStatsSample, analysis.DefaultPoolTagMappings)
 	if err != nil {
@@ -446,22 +473,28 @@ func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
 		data.RecentStats = recentBlocksStatsView{recentStats}
 	}
 
-	currentDiff, err := s.DB.LatestTemplateDifficultySnapshots(r.Context())
-	if err != nil {
-		log.Printf("server: latest template difficulty snapshots: %v", err)
-		currentDiff = nil
+	var currentDiff []db.TemplateDifficultySnapshot
+	if before == math.MaxInt64 && len(blocks) > 0 {
+		currentDiff, err = s.DB.CurrentTemplates(r.Context(), blocks[0].Height, blocks[0].Hash, time.Now().Add(-15*time.Second))
+		if err != nil {
+			log.Printf("server: template snapshots: %v", err)
+		}
 	}
-	lastMinedDiff, err := s.DB.LatestDifficultySnapshots(r.Context())
+	mined, err := s.DB.CurrentDifficultyPerAlgo(r.Context())
 	if err != nil {
-		log.Printf("server: latest difficulty snapshots: %v", err)
-		lastMinedDiff = nil
+		log.Printf("server: last mined: %v", err)
 	}
-	data.AlgoGlance = newAlgoGlanceRows(recentStats.Algos, currentDiff, lastMinedDiff)
-
+	var last []db.DifficultySnapshot
+	for _, v := range mined {
+		last = append(last, db.DifficultySnapshot{Algo: v.Algo, Height: v.Height, Difficulty: v.Difficulty, AdjustedDifficulty: v.AdjustedDifficulty})
+	}
+	data.AlgoGlance = newAlgoGlanceRows(recentStats.Algos, currentDiff, last)
 	if s.Node == nil {
 		data.MempoolStatsError = "mempool stats unavailable: no base-node GRPC host configured"
 	} else {
-		stats, err := s.Node.GetMempoolStats(r.Context())
+		ctx, cancel := context.WithTimeout(r.Context(), 150*time.Millisecond)
+		defer cancel()
+		stats, err := s.Node.GetMempoolStats(ctx)
 		if err != nil {
 			log.Printf("server: front page mempool stats: %v", err)
 			data.MempoolStatsError = "mempool stats unavailable"
@@ -478,19 +511,33 @@ func (s *Server) handleBlocksList(w http.ResponseWriter, r *http.Request) {
 
 // handleBlocksPartial serves the HTMX "load more" request: the next page of rows
 // strictly below ?before=<height>, rendered without the surrounding page layout.
+type blockPage struct {
+	Rows []blockView
+	More bool
+}
+
+func paginate(rows []db.Block) blockPage {
+	more := len(rows) > PageSize
+	if more {
+		rows = rows[:PageSize]
+	}
+	return blockPage{toBlockViews(rows), more}
+}
+
 func (s *Server) handleBlocksPartial(w http.ResponseWriter, r *http.Request) {
 	before, err := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
 	if err != nil {
 		http.Error(w, "invalid before parameter", http.StatusBadRequest)
 		return
 	}
-	blocks, err := s.DB.ListBlocks(r.Context(), before, PageSize)
+	blocks, err := s.DB.ListBlocks(r.Context(), before, PageSize+1)
 	if err != nil {
 		http.Error(w, "failed to load blocks", http.StatusInternalServerError)
 		log.Printf("server: list blocks partial: %v", err)
 		return
 	}
-	if err := s.rowsTmpl.ExecuteTemplate(w, "rows", toBlockViews(blocks)); err != nil {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.rowsTmpl.ExecuteTemplate(w, "rows", paginate(blocks)); err != nil {
 		log.Printf("server: render blocks partial: %v", err)
 	}
 }
@@ -585,12 +632,13 @@ func (s *Server) handlePoolStats(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleBlockDetail(w http.ResponseWriter, r *http.Request) {
 	heightStr := r.PathValue("height")
-	height, err := strconv.ParseUint(heightStr, 10, 64)
+	height, err := strconv.ParseUint(heightStr, 10, 63)
 	if err != nil {
 		http.Error(w, "invalid block height", http.StatusBadRequest)
 		return
 	}
-	block, err := s.DB.GetBlock(r.Context(), height)
+	detail, err := s.DB.BlockDetail(r.Context(), height)
+	block := detail.Block
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			http.NotFound(w, r)
@@ -600,27 +648,16 @@ func (s *Server) handleBlockDetail(w http.ResponseWriter, r *http.Request) {
 		log.Printf("server: get block %d: %v", height, err)
 		return
 	}
-	var prevHeight uint64
-	if block.Height > 0 {
-		prevHeight = block.Height - 1
+	var prevHeight *uint64
+	if block.Height > 0 && block.Height > requestState(r).Start {
+		parent := block.Height - 1
+		prevHeight = &parent
 	}
 
-	kernels, err := s.DB.GetKernelsForBlock(r.Context(), height)
-	if err != nil {
-		http.Error(w, "failed to load kernels", http.StatusInternalServerError)
-		log.Printf("server: get kernels for block %d: %v", height, err)
-		return
-	}
-	outputs, err := s.DB.GetOutputsForBlock(r.Context(), height)
-	if err != nil {
-		http.Error(w, "failed to load outputs", http.StatusInternalServerError)
-		log.Printf("server: get outputs for block %d: %v", height, err)
-		return
-	}
-
+	kernels, outputs := detail.Kernels, detail.Outputs
 	data := struct {
 		Block      blockView
-		PrevHeight uint64
+		PrevHeight *uint64
 		Kernels    []kernelView
 		Outputs    []outputView
 	}{
@@ -728,7 +765,7 @@ func toOutputViews(outputs []db.Output) []outputView {
 // package) and trimming trailing zeros after the decimal point (but always leaving
 // at least "X.0").
 func formatMicroMinotari(microMinotari uint64) string {
-	s := strconv.FormatFloat(float64(microMinotari)/float64(microMinotariPerXTM), 'f', 6, 64)
+	s := fmt.Sprintf("%d.%06d", microMinotari/microMinotariPerXTM, microMinotari%microMinotariPerXTM)
 	s = strings.TrimRight(s, "0")
 	s = strings.TrimSuffix(s, ".")
 	intPart, decPart, hasDec := cutLastDot(s)
@@ -772,24 +809,47 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
 
 	data := struct {
-		Query       string
-		Searched    bool
-		Unavailable bool
-		Result      txsearch.Result
-		Error       string
+		Query                                          string
+		Searched                                       bool
+		Unavailable                                    bool
+		Result                                         txsearch.Result
+		CanLink, CreationKnown, IndexedOnly, SpendLink bool
+		Observed                                       string
+		Error                                          string
 	}{Query: query}
 
 	if query != "" {
 		data.Searched = true
-		if s.Search == nil {
+		switch {
+		case s.Search == nil:
 			data.Unavailable = true
-		} else {
-			result, err := s.Search.Search(r.Context(), query)
-			if err != nil {
-				log.Printf("server: search %q: %v", query, err)
-				data.Error = "search failed - see server logs"
-			} else {
+		case !txsearch.ValidQuery(query):
+			data.Error = "Enter a 64 or 128 character hexadecimal value."
+		default:
+			data.IndexedOnly = s.Search.Node == nil
+			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer cancel()
+			result, err := s.Search.Search(ctx, query)
+			data.Observed = time.Now().UTC().Format(time.RFC3339)
+			switch {
+			case errors.Is(err, txsearch.ErrAmbiguous), errors.Is(err, pgx.ErrTooManyRows):
+				data.Error = "Multiple results found. Use a more specific identifier."
+			case err != nil:
+				data.Error = "Search incomplete. A lookup failed. Please try again later."
+			default:
 				data.Result = result
+				data.CreationKnown = result.Source == txsearch.SourceIndexed || result.BlockHash != ""
+				matches := func(height uint64, hash string) bool {
+					if s.DB == nil || hash == "" || height > math.MaxInt64 {
+						return false
+					}
+					b, err := s.DB.GetBlock(r.Context(), height)
+					return err == nil && b.Hash == hash
+				}
+				data.CanLink = result.Source == txsearch.SourceIndexed || matches(result.BlockHeight, result.BlockHash)
+				if ref := result.PaymentReference; ref != nil && ref.GetIsSpent() {
+					data.SpendLink = matches(ref.GetSpentHeight(), fmt.Sprintf("%x", ref.GetSpentBlockHash()))
+				}
 			}
 		}
 	}
@@ -812,18 +872,22 @@ func (s *Server) handleTxState(w http.ResponseWriter, r *http.Request) {
 		Checked     bool
 		Unavailable bool
 		Result      txsearch.TransactionStateResult
+		Observed    string
 		Error       string
 	}{ExcessSig: excessSig}
 
 	if excessSig != "" {
 		data.Checked = true
-		if s.Search == nil {
+		if s.Search == nil || s.Search.Node == nil {
 			data.Unavailable = true
 		} else {
 			result, err := s.Search.CheckTransactionState(r.Context(), excessSig)
+			data.Observed = time.Now().UTC().Format(time.RFC3339)
 			if err != nil {
-				log.Printf("server: tx-state %q: %v", excessSig, err)
-				data.Error = err.Error()
+				data.Error = "Transaction state unavailable. Please try again later."
+				if !txsearch.ValidQuery(excessSig) || len(strings.TrimPrefix(strings.TrimPrefix(excessSig, "0x"), "0X")) != 128 {
+					data.Error = "Enter the full 128 character hexadecimal signature."
+				}
 			} else {
 				data.Result = result
 			}

@@ -94,19 +94,18 @@ func TestUpsertDifficultySnapshot_InsertsOncePerAlgoHeight(t *testing.T) {
 		t.Fatal("expected first upsert for a new (algo, height) to report inserted=true")
 	}
 
-	// Re-upserting the exact same (algo, height) - simulating a poll tick where
-	// nothing changed - must be a no-op: no new row, inserted=false, no error.
+	// A later correction must replace stale same-height measurements.
 	inserted, err = d.UpsertDifficultySnapshot(ctx, DifficultySnapshot{
 		Algo:       "RXM",
 		Height:     1000,
-		Difficulty: 99999, // even with a different difficulty value, still a no-op
+		Difficulty: 99999,
 		RecordedAt: recordedAt.Add(time.Second),
 	})
 	if err != nil {
 		t.Fatalf("UpsertDifficultySnapshot (duplicate): %v", err)
 	}
-	if inserted {
-		t.Fatal("expected re-upserting the same (algo, height) to report inserted=false")
+	if !inserted {
+		t.Fatal("expected same-height correction")
 	}
 
 	got, err := d.LatestDifficultySnapshots(ctx)
@@ -116,8 +115,8 @@ func TestUpsertDifficultySnapshot_InsertsOncePerAlgoHeight(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("expected exactly 1 snapshot row after a duplicate upsert, got %d: %+v", len(got), got)
 	}
-	if got[0].Difficulty != 12345 {
-		t.Errorf("expected the original difficulty 12345 to be preserved (DO NOTHING), got %d", got[0].Difficulty)
+	if got[0].Difficulty != 99999 {
+		t.Errorf("expected correction to 99999, got %d", got[0].Difficulty)
 	}
 }
 

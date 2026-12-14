@@ -208,7 +208,7 @@ func TestTick_CarriesAdjustedDifficultyThrough(t *testing.T) {
 	database := openTestDB(t)
 	ctx := context.Background()
 
-	adjusted := int64(640_000)
+	adjusted := uint64(640_000)
 	fetcher := &fakeFetcher{
 		rows: []db.CurrentDifficultyRow{
 			{Algo: "RXM", Height: 1000, Difficulty: 20_000, AdjustedDifficulty: &adjusted},

@@ -1,0 +1,64 @@
+package db
+
+import (
+	"context"
+	"errors"
+	"fmt"
+)
+
+// AuditCoverage checks a restored or running database in one read-only
+// snapshot. It cannot attest to the source of a cryptographically valid fork.
+// Compare its boundaries and hashes with a separate archival peer as well.
+func (d *DB) AuditCoverage(ctx context.Context) (ChainState, error) {
+	var s ChainState
+	err := d.ReadSnapshot(ctx, func(ctx context.Context) error {
+		q := d.reader(ctx)
+		var err error
+		if err = checkSchema(ctx, q); err != nil {
+			return err
+		}
+		s, err = readChain(ctx, q)
+		if err != nil {
+			return err
+		}
+		if !s.Initialized || s.Quarantined {
+			return errors.New("db: no active verified interval")
+		}
+		var count, distinct uint64
+		var bad *int64
+		err = q.QueryRow(ctx, `
+ WITH k AS (
+  SELECT block_height, count(*) n, min(kernel_index) first_idx, max(kernel_index) last_idx
+  FROM kernels GROUP BY block_height
+ ), o AS (
+  SELECT block_height, count(*) n, min(output_index) first_idx, max(output_index) last_idx,
+         bool_or(output_type=1) AS coinbase
+  FROM outputs GROUP BY block_height
+ ), b AS (
+  SELECT *, lag(hash) OVER (ORDER BY height) AS expected_parent FROM blocks
+ )
+ SELECT count(*),count(DISTINCT b.hash),min(height) FILTER (WHERE
+     height NOT BETWEEN $1 AND $2 OR
+     (height=$2 AND hash<>$3) OR (height=0 AND hash<>$4) OR
+     (height>$1 AND prev_hash IS DISTINCT FROM expected_parent) OR
+     hash='' OR pow_algo IS DISTINCT FROM CASE pow_algo_raw WHEN 0 THEN 'RXM' WHEN 1 THEN 'SHA3X' WHEN 2 THEN 'RXT' WHEN 3 THEN 'C29' END OR
+     coalesce(k.n,0)<>kernel_count OR k.first_idx<0 OR k.last_idx>=kernel_count OR
+     coalesce(o.n,0)<>output_count OR o.first_idx<0 OR o.last_idx>=output_count OR
+     (height>0 AND (kernel_count=0 OR o.coinbase IS NOT TRUE OR
+        reward_micro_minotari<=0 OR difficulty<=0 OR achieved_difficulty IS NULL OR
+        adjusted_difficulty<difficulty OR achieved_difficulty<coalesce(adjusted_difficulty,difficulty))))
+ FROM b LEFT JOIN k ON k.block_height=b.height LEFT JOIN o ON o.block_height=b.height
+ `, s.Start, s.Height, s.Hash, s.GenesisHash).Scan(&count, &distinct, &bad)
+		if err != nil {
+			return fmt.Errorf("db: audit coverage: %w", err)
+		}
+		if bad != nil {
+			return fmt.Errorf("db: inconsistent parent, identity, children or measurements at height %d", *bad)
+		}
+		if count != s.Height-s.Start+1 || count != distinct {
+			return fmt.Errorf("db: interval [%d,%d] has %d blocks and %d distinct hashes", s.Start, s.Height, count, distinct)
+		}
+		return nil
+	})
+	return s, err
+}

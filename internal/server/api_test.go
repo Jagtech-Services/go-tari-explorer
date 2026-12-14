@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http/httptest"
 	"strings"
@@ -48,12 +49,13 @@ func assertJSONContentType(t *testing.T, rec *httptest.ResponseRecorder) {
 // helper (this package's analysis_test.go only has the simpler seedBlock, which
 // hardcodes PowAlgo "RXM" and leaves PoolTag/Difficulty unset - insufficient for this
 // file's per-algo/per-pool/per-difficulty analysis-route tests).
-func seedBlockFull(t *testing.T, d *db.DB, height uint64, powAlgo string, poolTag *string, difficulty int64) {
+func seedBlockFull(t *testing.T, d *db.DB, height uint64, powAlgo string, poolTag *string, difficulty uint64) {
 	t.Helper()
 	err := d.UpsertBlock(context.Background(), db.Block{
 		Height:            height,
-		Hash:              "aa",
-		PrevHash:          "bb",
+		Hash:              fmt.Sprintf("%064x", height+1),
+		PrevHash:          fmt.Sprintf("%064x", height),
+		Timestamp:         1000 + int64(height)*30,
 		OutputMr:          []byte{},
 		BlockOutputMr:     []byte{},
 		KernelMr:          []byte{},
@@ -571,8 +573,8 @@ func TestHandleAPIAnalysisBlockTime_HappyPath(t *testing.T) {
 		t.Fatalf("status = %d, want 200, body: %s", rec.Code, rec.Body.String())
 	}
 	rows := decodeJSON[[]db.BlockTimeBucketRow](t, rec)
-	if len(rows) != 1 {
-		t.Fatalf("len(rows) = %d, want 1 bucket", len(rows))
+	if len(rows) != 1 || rows[0].SampleCount != 1 || rows[0].MedianSeconds == nil || *rows[0].MedianSeconds != 30 {
+		t.Fatalf("expected one connected 30-second sample, got %+v", rows)
 	}
 }
 
@@ -626,9 +628,9 @@ func (f *fakeTipInfoBaseNodeServer) GetTipInfo(ctx context.Context, _ *tari_gene
 	return f.resp, nil
 }
 
-// startFakeTipInfoServer boots fake on a bufconn listener and returns a real
+// startFakeNodeServer boots fake on a bufconn listener and returns a real
 // *nodeclient.Client dialed against it, plus a cleanup func.
-func startFakeTipInfoServer(t *testing.T, fake *fakeTipInfoBaseNodeServer) (*nodeclient.Client, func()) {
+func startFakeNodeServer(t *testing.T, fake tari_generated.BaseNodeServer) (*nodeclient.Client, func()) {
 	t.Helper()
 
 	lis := bufconn.Listen(1024 * 1024)
@@ -689,7 +691,7 @@ func TestHandleAPITipInfo_HappyPath(t *testing.T) {
 			FailedCheckpoints:   false,
 		},
 	}
-	node, cleanup := startFakeTipInfoServer(t, fake)
+	node, cleanup := startFakeNodeServer(t, fake)
 	defer cleanup()
 
 	s, err := New(d, nil, "", nil, node)
@@ -730,7 +732,7 @@ func TestHandleAPITipInfo_HappyPath(t *testing.T) {
 func TestHandleAPITipInfo_GRPCCallFails(t *testing.T) {
 	d := openTestDB(t)
 	fake := &fakeTipInfoBaseNodeServer{err: status.Error(codes.Unavailable, "boom")}
-	node, cleanup := startFakeTipInfoServer(t, fake)
+	node, cleanup := startFakeNodeServer(t, fake)
 	defer cleanup()
 
 	s, err := New(d, nil, "", nil, node)

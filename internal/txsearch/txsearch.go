@@ -117,6 +117,17 @@ func decodeQuery(query string) ([]byte, error) {
 	return hex.DecodeString(q)
 }
 
+var ErrAmbiguous = errors.New("txsearch: ambiguous live result")
+
+// ValidQuery reports whether a hex query has a supported binary shape.
+func ValidQuery(q string) bool {
+	if len(q) > 130 {
+		return false
+	}
+	b, err := decodeQuery(q)
+	return err == nil && (len(b) == 32 || len(b) == 64)
+}
+
 // Search resolves query per the package doc's strategy above. A non-hex or
 // unsupported-length query, or a hex value that matches nothing, all come back as
 // Result{Found: false} (not an error) - only genuine lookup failures (a DB error other
@@ -157,11 +168,18 @@ func (s *Searcher) search32(ctx context.Context, query string, raw []byte) (Resu
 	}
 
 	if s.Node != nil {
-		if blocks, err := s.Node.SearchUtxos(ctx, [][]byte{raw}); err == nil && len(blocks) > 0 {
-			return liveResult(query, KindOutput, blocks[0]), nil
+		blocks, utxoErr := s.Node.SearchUtxos(ctx, [][]byte{raw})
+		if utxoErr == nil && len(blocks) > 0 {
+			return liveResult(query, KindOutput, blocks)
 		}
-
-		if refs, err := s.Node.SearchPaymentReferences(ctx, []string{hex.EncodeToString(raw)}); err == nil && len(refs) > 0 {
+		refs, refErr := s.Node.SearchPaymentReferences(ctx, []string{hex.EncodeToString(raw)})
+		if refErr == nil && len(refs) > 0 {
+			if len(refs) != 1 {
+				return Result{}, ErrAmbiguous
+			}
+			if refs[0] == nil {
+				return Result{}, errors.New("txsearch: empty payment reference")
+			}
 			ref := refs[0]
 			return Result{
 				Query:            query,
@@ -173,6 +191,10 @@ func (s *Searcher) search32(ctx context.Context, query string, raw []byte) (Resu
 				PaymentReference: ref,
 			}, nil
 		}
+		if err := errors.Join(utxoErr, refErr); err != nil {
+			return Result{}, fmt.Errorf("txsearch: incomplete live lookup: %w", err)
+		}
+
 	}
 
 	return Result{Query: query}, nil
@@ -193,8 +215,12 @@ func (s *Searcher) search64(ctx context.Context, query string, raw []byte) (Resu
 
 	if s.Node != nil {
 		signature := &tari_generated.Signature{PublicNonce: nonce, Signature: sig}
-		if blocks, err := s.Node.SearchKernels(ctx, []*tari_generated.Signature{signature}); err == nil && len(blocks) > 0 {
-			return liveResult(query, KindKernel, blocks[0]), nil
+		blocks, err := s.Node.SearchKernels(ctx, []*tari_generated.Signature{signature})
+		if err != nil {
+			return Result{}, fmt.Errorf("txsearch: live kernel lookup: %w", err)
+		}
+		if len(blocks) > 0 {
+			return liveResult(query, KindKernel, blocks)
 		}
 	}
 
@@ -202,8 +228,14 @@ func (s *Searcher) search64(ctx context.Context, query string, raw []byte) (Resu
 }
 
 // liveResult builds a Result from a live SearchKernels/SearchUtxos hit.
-func liveResult(query string, kind Kind, block *tari_generated.HistoricalBlock) Result {
-	header := block.GetBlock().GetHeader()
+func liveResult(query string, kind Kind, blocks []*tari_generated.HistoricalBlock) (Result, error) {
+	if len(blocks) != 1 {
+		return Result{}, ErrAmbiguous
+	}
+	header := blocks[0].GetBlock().GetHeader()
+	if header == nil || len(header.GetHash()) == 0 {
+		return Result{}, errors.New("txsearch: incomplete block reference")
+	}
 	return Result{
 		Query:       query,
 		Found:       true,
@@ -211,7 +243,7 @@ func liveResult(query string, kind Kind, block *tari_generated.HistoricalBlock) 
 		Source:      SourceLive,
 		BlockHeight: header.GetHeight(),
 		BlockHash:   hex.EncodeToString(header.GetHash()),
-	}
+	}, nil
 }
 
 // TransactionStateResult is the human-facing outcome of CheckTransactionState.

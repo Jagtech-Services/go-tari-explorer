@@ -1,18 +1,5 @@
-// Package difficultypoller implements the tick-and-upsert loop behind
-// cmd/difficulty-poller: on a short configurable interval, read each pow-algo's latest
-// indexed (height, difficulty) from the already-indexed `blocks` table (via
-// internal/db.DB.CurrentDifficultyPerAlgo - no live base-node GRPC call, see that
-// method's doc comment for why the difficulty on an algo's most-recently-indexed block
-// already is that algo's live current target) and upsert a new difficulty_snapshots
-// row for any algo whose height has actually advanced since the last recorded snapshot.
-//
-// Unlike internal/mempoolpoller (which inserts exactly one new row every tick, because
-// a mempool snapshot has no natural key to de-duplicate against), this poller ticks
-// far more often than blocks are actually found per algo - so most ticks are expected
-// to observe no change and insert nothing. That's the point: Postgres's
-// ON CONFLICT (algo, height) DO NOTHING (db.UpsertDifficultySnapshot) makes re-checking
-// an unchanged height on every tick cheap and idempotent, so difficulty_snapshots ends
-// up with exactly one row per (algo, height) ever actually observed, not one per tick.
+// Package difficultypoller persists the latest mined targets. An unchanged
+// observation is ignored. A correction at the same height replaces stale values.
 package difficultypoller
 
 import (
@@ -74,12 +61,7 @@ func (p *Poller) now() time.Time {
 	return time.Now().UTC()
 }
 
-// Tick fetches every algo's current (height, difficulty) from p.Source and attempts to
-// upsert a difficulty_snapshots row for each one, via p.Sink (ON CONFLICT (algo,
-// height) DO NOTHING - see db.UpsertDifficultySnapshot). Returns the number of rows
-// actually inserted (0 on a tick where nothing changed - the common case between
-// blocks) and the first upsert error encountered, if any (a single algo's upsert
-// failing doesn't stop the others in the same tick from being attempted).
+// Tick samples the latest blocks and counts insertions and corrections.
 func (p *Poller) Tick(ctx context.Context) (inserted int, err error) {
 	rows, ferr := p.Source.CurrentDifficultyPerAlgo(ctx)
 	if ferr != nil {

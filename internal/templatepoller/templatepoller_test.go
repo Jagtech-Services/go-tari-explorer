@@ -86,7 +86,7 @@ func TestTick_HappyPathAllFourAlgos(t *testing.T) {
 	template := func(height, targetDifficulty, reward uint64) *tari_generated.NewBlockTemplateResponse {
 		return &tari_generated.NewBlockTemplateResponse{
 			NewBlockTemplate: &tari_generated.NewBlockTemplate{
-				Header: &tari_generated.NewBlockHeaderTemplate{Height: height},
+				Header: &tari_generated.NewBlockHeaderTemplate{PrevHash: make([]byte, 32), Height: height},
 			},
 			MinerData: &tari_generated.MinerData{TargetDifficulty: targetDifficulty, Reward: reward},
 		}
@@ -150,7 +150,7 @@ func TestTick_OneAlgoFetchErrorDoesNotBlockOthers(t *testing.T) {
 	template := func(height, targetDifficulty, reward uint64) *tari_generated.NewBlockTemplateResponse {
 		return &tari_generated.NewBlockTemplateResponse{
 			NewBlockTemplate: &tari_generated.NewBlockTemplate{
-				Header: &tari_generated.NewBlockHeaderTemplate{Height: height},
+				Header: &tari_generated.NewBlockHeaderTemplate{PrevHash: make([]byte, 32), Height: height},
 			},
 			MinerData: &tari_generated.MinerData{TargetDifficulty: targetDifficulty, Reward: reward},
 		}
@@ -199,7 +199,7 @@ func TestTick_OneAlgoFetchErrorDoesNotBlockOthers(t *testing.T) {
 func TestTick_AlreadyKnownHeightStillCallsUpsert(t *testing.T) {
 	template := &tari_generated.NewBlockTemplateResponse{
 		NewBlockTemplate: &tari_generated.NewBlockTemplate{
-			Header: &tari_generated.NewBlockHeaderTemplate{Height: 1000},
+			Header: &tari_generated.NewBlockHeaderTemplate{PrevHash: make([]byte, 32), Height: 1000},
 		},
 		MinerData: &tari_generated.MinerData{TargetDifficulty: 111, Reward: 5000},
 	}
@@ -250,7 +250,7 @@ func TestTick_AlreadyKnownHeightStillCallsUpsert(t *testing.T) {
 func TestTick_UpsertErrorDoesNotBlockOtherAlgos(t *testing.T) {
 	template := &tari_generated.NewBlockTemplateResponse{
 		NewBlockTemplate: &tari_generated.NewBlockTemplate{
-			Header: &tari_generated.NewBlockHeaderTemplate{Height: 1000},
+			Header: &tari_generated.NewBlockHeaderTemplate{PrevHash: make([]byte, 32), Height: 1000},
 		},
 		MinerData: &tari_generated.MinerData{TargetDifficulty: 111, Reward: 5000},
 	}

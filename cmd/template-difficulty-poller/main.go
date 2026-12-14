@@ -32,7 +32,7 @@ import (
 )
 
 func main() {
-	postgresDSN := flag.String("postgres-dsn", config.PostgresDSN(), "Postgres connection string (env: TARI_EXPLORER_POSTGRES_DSN)")
+	postgresDSN := config.PostgresDSNFlag(flag.CommandLine)
 	nodeHosts := flag.String("base-node-grpc-hosts", envOrJoin("TARI_EXPLORER_NODE_HOSTS", config.NodeGRPCHosts()), "Comma-separated list of base-node GRPC host:port targets")
 	pollInterval := flag.Duration("poll-interval", config.TemplateDifficultyPollInterval(), "How often to poll GetNewBlockTemplate per algo and upsert a new template_difficulty_snapshots row (env: TARI_EXPLORER_TEMPLATE_DIFFICULTY_POLL_INTERVAL)")
 	flag.Parse()
@@ -41,7 +41,7 @@ func main() {
 	defer cancel()
 
 	hosts := config.ParseHostList(*nodeHosts)
-	node, err := nodeclient.New(hosts)
+	node, err := nodeclient.NewConfigured(hosts)
 	if err != nil {
 		log.Fatalf("template-difficulty-poller: %v", err)
 	}
@@ -57,6 +57,7 @@ func main() {
 		log.Fatalf("template-difficulty-poller: migrate: %v", err)
 	}
 
+	node.SetGenesisSource(database.IndexGenesis)
 	poller := templatepoller.New(node, database)
 
 	log.Printf("template-difficulty-poller: polling GetNewBlockTemplate (per algo) every %s across hosts %v", *pollInterval, hosts)

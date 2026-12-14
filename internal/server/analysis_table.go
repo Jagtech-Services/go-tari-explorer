@@ -45,61 +45,31 @@ func formatSeriesValue(v float64, isCount bool) string {
 	return humanizeFloat(v, 2)
 }
 
-// newAnalysisTableView shapes points/order (the same values already returned by every
-// internal/analysis chart-data function) into an analysisTableView. isCount selects
-// the per-series formatting rule (block counts render as plain integers, everything
-// else - difficulty, block-time seconds - renders with 2 decimal places) uniformly for
-// every series in order; callers with genuinely mixed count/non-count series don't
-// exist among the 5 current analysis views, so a single bool per call site is
-// sufficient. Never panics on an empty points or order slice - it just produces a
-// table with a header row (or an empty Columns/Rows pair if order is also empty) and
-// zero data rows.
+// The same ordered series is used for both a table and its chart.
 func newAnalysisTableView(points []chartrender.Point, order []string, isCount bool) *analysisTableView {
-	columns := make([]string, 0, len(order)+1)
-	columns = append(columns, "Height")
-	columns = append(columns, order...)
-
-	rows := make([]analysisTableRow, 0, len(points))
-	for _, pt := range points {
-		values := make([]string, len(order))
-		for i, name := range order {
-			values[i] = formatSeriesValue(pt.Series[name], isCount)
-		}
-		rows = append(rows, analysisTableRow{
-			Height: formatBucketHeight(pt.X),
-			Values: values,
-		})
-	}
-
-	return &analysisTableView{Columns: columns, Rows: rows}
+	return seriesTable(points, order, func(pt chartrender.Point, name string) string { return formatSeriesValue(pt.Series[name], isCount) })
 }
 
-// newRewardsTableView shapes points/order into an analysisTableView exactly like
-// newAnalysisTableView does, but for the two rewards-by-X views: every series value is
-// a raw MicroMinotari sum (see db.RewardBucketRow / db.RewardPoolBucketRow), so each
-// cell is rendered via formatMicroMinotari (XTM, trailing-zero-trimmed) rather than
-// either of formatSeriesValue's isCount/2-decimal-float paths - those would render the
-// wrong units here (a bare integer or "1234.56" with no XTM suffix, off by a factor of
-// 1e6 from a human-readable amount). Reuses formatMicroMinotari's existing
-// rounding/trimming logic rather than reimplementing it; negative values never occur
-// here (a summed reward is always >= 0) so the float64 -> uint64 conversion below is
-// safe after rounding.
 func newRewardsTableView(points []chartrender.Point, order []string) *analysisTableView {
-	columns := make([]string, 0, len(order)+1)
-	columns = append(columns, "Height")
-	columns = append(columns, order...)
-
-	rows := make([]analysisTableRow, 0, len(points))
-	for _, pt := range points {
-		values := make([]string, len(order))
-		for i, name := range order {
-			values[i] = formatMicroMinotari(uint64(math.Round(pt.Series[name])))
+	return seriesTable(points, order, func(pt chartrender.Point, name string) string {
+		if amount, ok := pt.Exact[name]; ok {
+			return formatMicroMinotari(amount)
 		}
-		rows = append(rows, analysisTableRow{
-			Height: formatBucketHeight(pt.X),
-			Values: values,
-		})
-	}
+		return formatMicroMinotari(uint64(math.Round(pt.Series[name])))
+	})
+}
 
-	return &analysisTableView{Columns: columns, Rows: rows}
+func seriesTable(points []chartrender.Point, order []string, format func(chartrender.Point, string) string) *analysisTableView {
+	table := &analysisTableView{Columns: append([]string{"Height"}, order...), Rows: make([]analysisTableRow, len(points))}
+	for i, pt := range points {
+		values := make([]string, len(order))
+		for j, name := range order {
+			values[j] = "n/a"
+			if _, ok := pt.Series[name]; ok {
+				values[j] = format(pt, name)
+			}
+		}
+		table.Rows[i] = analysisTableRow{Height: formatBucketHeight(pt.X), Values: values}
+	}
+	return table
 }

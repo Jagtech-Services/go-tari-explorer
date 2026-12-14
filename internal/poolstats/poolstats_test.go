@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 // samplePoolStatsJSON mirrors a real GET /api/pool/stats response captured against the
@@ -81,10 +83,10 @@ func TestHTTPClient_GetStats_NonNullOptionalFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetStats() error = %v", err)
 	}
-	if stats.TotalMinersPaid == nil || *stats.TotalMinersPaid != 12.5 {
+	if stats.TotalMinersPaid == nil || *stats.TotalMinersPaid != "12.5" {
 		t.Errorf("TotalMinersPaid = %v, want 12.5", stats.TotalMinersPaid)
 	}
-	if stats.TotalPayments == nil || *stats.TotalPayments != 3 {
+	if stats.TotalPayments == nil || *stats.TotalPayments != "3" {
 		t.Errorf("TotalPayments = %v, want 3", stats.TotalPayments)
 	}
 }
@@ -136,7 +138,75 @@ func TestPoolStatsResponseShape(t *testing.T) {
 	if err := json.Unmarshal([]byte(samplePoolStatsJSON), &parsed); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if parsed.PoolStatistics.HashRate != 123456 {
-		t.Errorf("HashRate = %d, want 123456", parsed.PoolStatistics.HashRate)
+	if parsed.PoolStatistics.HashRate == nil || *parsed.PoolStatistics.HashRate != 123456 {
+		t.Errorf("HashRate = %v, want 123456", parsed.PoolStatistics.HashRate)
+	}
+}
+
+func TestHTTPClientRequiredFields(t *testing.T) {
+	replace := func(old, new string) string { return strings.Replace(samplePoolStatsJSON, old, new, 1) }
+	for name, body := range map[string]string{
+		"null": "null", "empty": "{}", "error": `{"error":"unavailable"}`,
+		"partial":       `{"pool_statistics":{"hashRate":30}}`,
+		"missing":       replace(`"miners": 7,`, ""),
+		"null field":    replace("123456", "null"),
+		"negative":      replace("123456", "-1"),
+		"quoted amount": replace("null", `"1"`),
+		"millis":        replace("1755400000", "1755400000000"),
+		"trailing":      samplePoolStatsJSON + "{}",
+		"too large":     samplePoolStatsJSON + strings.Repeat(" ", maxStatsBytes),
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }))
+			defer srv.Close()
+			if _, err := NewHTTPClient(srv.URL, nil).GetStats(context.Background()); err == nil {
+				t.Fatal("invalid feed accepted")
+			}
+		})
+	}
+}
+
+func TestHTTPClientZeroAndPrecisePayments(t *testing.T) {
+	const decimal = "9007199254740993.125"
+	body := strings.NewReplacer("123456", "0", "null", decimal).Replace(samplePoolStatsJSON)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) }))
+	defer srv.Close()
+	got, err := NewHTTPClient(srv.URL, nil).GetStats(context.Background())
+	if err != nil || got.HashRate != 0 || got.TotalMinersPaid == nil || *got.TotalMinersPaid != decimal {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil || !strings.Contains(string(encoded), `"total_miners_paid":`+decimal) {
+		t.Fatalf("lost payment precision: %s, %v", encoded, err)
+	}
+}
+
+func TestHTTPClientRejectsStaleObservations(t *testing.T) {
+	now := time.Now().UTC()
+	for name, headers := range map[string]http.Header{
+		"missing date":        {"Date": nil},
+		"bad date":            {"Date": {"bad"}},
+		"stale":               {"Date": {now.Add(-6 * time.Minute).Format(http.TimeFormat)}},
+		"future":              {"Date": {now.Add(2 * time.Minute).Format(http.TimeFormat)}},
+		"cache age":           {"Age": {"301"}},
+		"invalid cache age":   {"Age": {"-1"}},
+		"overflow":            {"Age": {"18446744073709551616"}},
+		"stale cache warning": {"Warning": {`110 cache "Response is stale"`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Cache-Control") != "no-cache" {
+					t.Error("did not request revalidation")
+				}
+				for key, values := range headers {
+					w.Header()[key] = values
+				}
+				_, _ = w.Write([]byte(samplePoolStatsJSON))
+			}))
+			defer srv.Close()
+			if _, err := NewHTTPClient(srv.URL, nil).GetStats(context.Background()); err == nil {
+				t.Fatal("stale or unverifiable HTTP age accepted")
+			}
+		})
 	}
 }

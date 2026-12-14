@@ -21,7 +21,7 @@ func TestHandleBlockDetail_RendersDifficultyRecordedAndAdjustedRows(t *testing.T
 	d := openTestDB(t)
 	ctx := context.Background()
 
-	adjusted := int64(320_000)
+	adjusted := uint64(320_000)
 	if err := d.UpsertBlock(ctx, db.Block{
 		Height:             900,
 		Hash:               "aa",
@@ -60,10 +60,10 @@ func TestHandleBlockDetail_RendersDifficultyRecordedAndAdjustedRows(t *testing.T
 	}
 	html := string(body)
 
-	if !strings.Contains(html, "<th>Difficulty (recorded)</th><td>10000</td>") {
+	if !strings.Contains(html, "<th>Target difficulty</th><td>10,000</td>") {
 		t.Errorf("expected rendered page to contain the recorded-difficulty row, body:\n%s", html)
 	}
-	if !strings.Contains(html, "<th>Difficulty (real, TIP-004 adjusted)</th><td>320,000</td>") {
+	if !strings.Contains(html, "<th>Adjusted target</th><td>320,000</td>") {
 		t.Errorf("expected rendered page to contain the adjusted-difficulty row with value 320,000, body:\n%s", html)
 	}
 }
@@ -114,7 +114,7 @@ func TestHandleBlockDetail_AdjustedDifficultyNilRendersNotYetCaptured(t *testing
 	}
 	html := string(body)
 
-	if !strings.Contains(html, "<th>Difficulty (real, TIP-004 adjusted)</th><td>not yet captured</td>") {
+	if !strings.Contains(html, "<th>Adjusted target</th><td>not yet captured</td>") {
 		t.Errorf("expected rendered page to show \"not yet captured\" for a NULL adjusted_difficulty, body:\n%s", html)
 	}
 }
@@ -122,7 +122,7 @@ func TestHandleBlockDetail_AdjustedDifficultyNilRendersNotYetCaptured(t *testing
 // TestHandleBlockDetail_RendersAchievedDifficultyRow is a template-level smoke test
 // for the block detail page's third difficulty row (see templates/block_detail.html):
 // proves the real HTTP handler, through the real html/template, renders
-// "Difficulty (achieved — actual mining power)" with its captured value - catching a
+// "Achieved difficulty (proof score)" with its captured value - catching a
 // template-syntax/field-name typo that a pure Go unit test on
 // blockView.AchievedDifficultyDisplay alone wouldn't. Mirrors
 // TestHandleBlockDetail_RendersDifficultyRecordedAndAdjustedRows one column over.
@@ -130,8 +130,8 @@ func TestHandleBlockDetail_RendersAchievedDifficultyRow(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
 
-	adjusted := int64(101_670)
-	achieved := int64(193_350)
+	adjusted := uint64(101_670)
+	achieved := uint64(193_350)
 	if err := d.UpsertBlock(ctx, db.Block{
 		Height:             902,
 		Hash:               "ee",
@@ -171,7 +171,7 @@ func TestHandleBlockDetail_RendersAchievedDifficultyRow(t *testing.T) {
 	}
 	html := string(body)
 
-	if !strings.Contains(html, "<th>Difficulty (achieved — actual mining power)</th><td>193,350</td>") {
+	if !strings.Contains(html, "<th>Achieved difficulty (proof score)</th><td>193,350</td>") {
 		t.Errorf("expected rendered page to contain the achieved-difficulty row with value 193,350, body:\n%s", html)
 	}
 }
@@ -224,7 +224,7 @@ func TestHandleBlockDetail_AchievedDifficultyNilRendersNotYetCaptured(t *testing
 	}
 	html := string(body)
 
-	if !strings.Contains(html, "<th>Difficulty (achieved — actual mining power)</th><td>not yet captured</td>") {
+	if !strings.Contains(html, "<th>Achieved difficulty (proof score)</th><td>not yet captured</td>") {
 		t.Errorf("expected rendered page to show \"not yet captured\" for a NULL achieved_difficulty, body:\n%s", html)
 	}
 }

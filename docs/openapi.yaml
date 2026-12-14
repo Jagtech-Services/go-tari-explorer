@@ -2,36 +2,21 @@ openapi: 3.0.3
 info:
   title: go-tari-explorer API
   description: >-
-    Read-only JSON API over this (L1) Tari block explorer's Postgres-backed data:
-    indexed blocks (with per-kernel/per-output breakdown), pool-wide mining statistics,
-    height-bucketed historical analysis (algo distribution, pool share, per-pool algo
-    breakdown, block time, difficulty, rewards by algo/pool), a live chain-tip snapshot,
-    and a liveness probe. Every route in this namespace is served by
-    `internal/server/api.go`, mirrors one existing HTML route's Store/DB query and
-    pagination/filter semantics 1:1 (see that file's own doc comments), and is strictly
-    additive alongside (never a replacement for) this repo's existing server-rendered
-    HTML+HTMX UI.
-
-    This covers only the Phase 1 `/api/*` surface (blocks/pool-stats/analysis/tip-info/
-    health) that exists as of this spec's writing. A Phase 2 surface (search/tx-state/
-    mempool - the live-GRPC, rate-limited routes) is a separate, not-yet-written follow-up
-    and is intentionally not documented here.
-  version: "0.1.0"
+    Read-only Tari explorer. Indexed responses carry X-Index-Status and,
+    for initialized indexes, X-Index-Start, X-Index-Height, X-Index-Hash and
+    X-Index-Revision. These describe the same database snapshot as the response.
+    A partial interval can omit earlier history. Check /api/ready before
+    claiming the index is current. Use *_exact decimal strings in clients with
+    binary64 numbers. Byte fields use base64 except for explicit hex hashes.
+    Analysis accepts at most 500,000 inclusive heights and 1,000 aligned buckets.
+    Invalid, inverted, repeated and oversized range arguments return 400.
+  version: "0.2.0"
   contact:
     name: go-tari-explorer
     url: https://github.com/Jagtech-Services/go-tari-explorer
 servers:
-  # This repo's cmd/server binary is deployed twice from the same build (see the
-  # tari-explorer-server / tari-explorer-testnet-server systemd units on the ops
-  # side): mainnet is this repo's primary/canonical instance and is listed first,
-  # testnet/Esmeralda second. Local dev (cmd/server's -http-addr default, see
-  # README.md's Configuration table) is kept last.
-  - url: https://explorer.supportxtm.com
-    description: Public mainnet deployment
-  - url: https://testnet.supportxtm.com
-    description: Public testnet (Esmeralda) deployment
-  - url: http://localhost:8080
-    description: Local development (cmd/server default listen address, -http-addr)
+  - url: /
+    description: Explorer serving this specification
 
 tags:
   - name: blocks
@@ -73,8 +58,13 @@ paths:
             type: integer
             minimum: 1
             default: 25
-            maximum: 100
       responses:
+        "503":
+          description: Index unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: >-
             An array of blocks. An empty result is always marshaled as a JSON array
@@ -110,12 +100,18 @@ paths:
         - name: height
           in: path
           required: true
-          description: Block height. Must parse as a non-negative uint64.
+          description: Block height. Must fit a non-negative signed 64-bit integer.
           schema:
             type: integer
             format: int64
             minimum: 0
       responses:
+        "503":
+          description: Index unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: The block, its kernels, and its outputs.
           content:
@@ -182,6 +178,18 @@ paths:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
       responses:
+        "400":
+          description: Malformed or out-of-range query.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "503":
+          description: Index unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: >-
             An array of per-bucket per-algo block counts. An empty result is always
@@ -213,6 +221,18 @@ paths:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
       responses:
+        "400":
+          description: Malformed or out-of-range query.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "503":
+          description: Index unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: >-
             An array of per-bucket per-pool block counts (long/tidy row shape - one
@@ -259,6 +279,12 @@ paths:
           schema:
             type: string
       responses:
+        "503":
+          description: Index unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: >-
             An array of per-bucket per-algo block counts for the resolved pool. An
@@ -297,6 +323,18 @@ paths:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
       responses:
+        "400":
+          description: Malformed or out-of-range query.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "503":
+          description: Index unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: >-
             An array of per-bucket block-time statistics. An empty result is always
@@ -328,6 +366,18 @@ paths:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
       responses:
+        "400":
+          description: Malformed or out-of-range query.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "503":
+          description: Index unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: >-
             An array of per-bucket per-algo average difficulty. An empty result is
@@ -359,6 +409,18 @@ paths:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
       responses:
+        "400":
+          description: Malformed or out-of-range query.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "503":
+          description: Index unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: >-
             An array of per-bucket per-algo summed rewards. An empty result is
@@ -391,6 +453,18 @@ paths:
         - $ref: "#/components/parameters/From"
         - $ref: "#/components/parameters/To"
       responses:
+        "400":
+          description: Malformed or out-of-range query.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
+        "503":
+          description: Index unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: >-
             An array of per-bucket per-pool summed rewards (long/tidy row shape). An
@@ -421,6 +495,12 @@ paths:
         `db.Block.Hash`/`PrevHash`), and `base_node_state` is the human enum name
         (e.g. `"LISTENING"`), not its raw wire int32.
       responses:
+        "429":
+          description: Live lookup rate exceeded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiError"
         "200":
           description: Current chain-tip snapshot.
           content:
@@ -435,6 +515,25 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiError"
+
+  /api/ready:
+    get:
+      operationId: getReadiness
+      tags: [health]
+      summary: Verify schema and the last indexed tip
+      responses:
+        "200":
+          description: Verified tip observed within 90 seconds. Check start_height for retained coverage.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Readiness"
+        "503":
+          description: Index unavailable, empty, syncing, stale or quarantined.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Readiness"
 
   /api/health:
     get:
@@ -507,50 +606,24 @@ components:
     BucketSize:
       name: bucket_size
       in: query
-      required: false
-      description: >-
-        Height-bucket width. Defaults to `analysis.DefaultBucketSize` (1000) when
-        absent. Unlike `/api/blocks`'s `before`/`limit`, a malformed or zero value
-        here is NOT a 400 - it is silently treated as absent and falls back to the
-        default (`s.parseAnalysisParams`'s "read-only reporting page, not a
-        form that mutates state" rationale).
-      schema:
-        type: integer
-        format: int64
-        minimum: 1
-        default: 1000
+      description: Positive height bucket width, aligned to multiples from genesis.
+      schema: {type: integer, minimum: 1, maximum: 9007199254740991, default: 1000}
     From:
       name: from
       in: query
-      required: false
-      description: >-
-        Inclusive lower height bound. Defaults to
-        `max(0, highest-indexed-height - 10000)` when absent (the last ~10,000
-        indexed blocks), or `0` if the table is empty/errored. A malformed value is
-        silently treated as absent, same as `bucket_size` above.
-      schema:
-        type: integer
-        format: int64
-        minimum: 0
+      description: Inclusive lower height. Defaults to max(0, to minus 10000).
+      schema: {type: integer, minimum: 0, maximum: 9007199254740991}
     To:
       name: to
       in: query
-      required: false
-      description: >-
-        Inclusive upper height bound. Defaults to the highest currently-indexed
-        block height when absent, or `1000000` if the table is empty/errored. A
-        malformed value (or literal `0`) is silently treated as absent, same as
-        `bucket_size` above.
-      schema:
-        type: integer
-        format: int64
-        minimum: 0
+      description: Inclusive upper height. Defaults to the indexed tip or zero on an empty index. Explicit zero selects genesis.
+      schema: {type: integer, minimum: 0, maximum: 9007199254740991}
 
   schemas:
     ApiError:
       type: object
       description: >-
-        Shared error-response shape for every /api/* route's 400/404/500/503
+        Shared error-response shape for ordinary 400/404/429/500/503
         responses - this repo returns valid JSON even on error, never a plain-text
         body (unlike the HTML routes' `http.Error`).
       required: [error]
@@ -562,15 +635,9 @@ components:
     Block:
       type: object
       description: >-
-        Mirrors `db.Block` exactly (marshaled directly, not through the HTML-only
-        `blockView` adapter) - a full decomposition of the real Tari protobuf
-        BlockHeader message plus its nested ProofOfWork message (flattened with a
-        `pow_` prefix), plus block-level summary fields derived from the block body.
-        `hash`/`prev_hash` are hex-encoded strings; every other `[]byte` field below
-        marshals via `encoding/json`'s default `[]byte` behavior (a base64 string) -
-        these are secondary merkle-root/offset/proof-of-work fields, not primary
-        searchable identifiers, so they are NOT hex-encoded (unlike `/api/tip-info`'s
-        DTO, which hex-encodes its two primary hash fields by contrast).
+        Indexed header, proof of work and summary. Hash and prev_hash are
+        hexadecimal. Other byte fields are base64. A missing measurement and a
+        measured value are distinct. See the descriptions of each target.
       required:
         - height
         - hash
@@ -597,6 +664,23 @@ components:
         - pool_tag
         - reward_micro_minotari
       properties:
+        difficulty_exact:
+          type: string
+          pattern: "^[0-9]+$"
+        nonce_exact:
+          type: string
+          pattern: "^[0-9]+$"
+        adjusted_difficulty_exact:
+          type: string
+          pattern: "^[0-9]+$"
+          nullable: true
+        achieved_difficulty_exact:
+          type: string
+          pattern: "^[0-9]+$"
+          nullable: true
+        reward_micro_minotari_exact:
+          type: string
+          pattern: "^[0-9]+$"
         height:
           type: integer
           format: int64
@@ -637,7 +721,6 @@ components:
           description: Base64-encoded raw bytes (BlockHeader.TotalKernelOffset).
         nonce:
           type: integer
-          format: int64
           minimum: 0
         kernel_mmr_size:
           type: integer
@@ -676,7 +759,8 @@ components:
           description: Classified algo string (see internal/poolattr.AlgoFromRaw).
         difficulty:
           type: integer
-          format: int64
+          minimum: 0
+          description: Raw mining target. Zero denotes a missing measurement.
         kernel_count:
           type: integer
           format: int32
@@ -689,14 +773,22 @@ components:
           type: string
           nullable: true
           description: Null means unattributed.
+        adjusted_difficulty:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: Consensus-adjusted target, null when unavailable.
+        achieved_difficulty:
+          type: integer
+          nullable: true
+          minimum: 0
+          description: Achieved proof score, null when unavailable.
         reward_micro_minotari:
           type: integer
-          format: int64
           minimum: 0
-          description: >-
-            Raw MicroMinotari coinbase reward. 0 means "unknown" (BulletProofPlus-
-            hidden, or not yet backfilled - see migrations/0008_reward_micro_minotari
-            .up.sql), not "no reward".
+          description: Header subsidy plus fees in MicroMinotari. Zero denotes an unknown reward.
+        reward_known:
+          type: boolean
 
     Kernel:
       type: object
@@ -716,6 +808,12 @@ components:
         - excess_sig_signature
         - hash
       properties:
+        fee_exact:
+          type: string
+          pattern: "^[0-9]+$"
+        lock_height_exact:
+          type: string
+          pattern: "^[0-9]+$"
         block_height:
           type: integer
           format: int64
@@ -769,6 +867,9 @@ components:
         - coinbase_extra
         - commitment
       properties:
+        maturity_exact:
+          type: string
+          pattern: "^[0-9]+$"
         block_height:
           type: integer
           format: int64
@@ -793,7 +894,6 @@ components:
             possible and is not itself an API error.
         maturity:
           type: integer
-          format: int64
           minimum: 0
         coinbase_extra:
           type: string
@@ -1020,14 +1120,39 @@ components:
     RewardBucketRow:
       type: object
       description: >-
-        Mirrors `db.RewardBucketRow` - structurally identical to AlgoBucketRow, but
-        each field is the SUM of raw MicroMinotari `reward_micro_minotari` for
-        blocks in that bucket attributed to that algo (not a block count). A bucket/
-        algo combination with zero blocks (or blocks whose reward is genuinely/
-        unknowably 0) sums to 0, not null - unlike DifficultyBucketRow's AVG()-based
-        nullability, SUM() over zero/all-zero rows is a real 0, not SQL NULL.
+        Sum of known rewards per algorithm, in MicroMinotari. A missing
+        *_unknown count means zero unknown observations. Positive counts
+        identify incomplete totals. Use *_exact decimal strings for arithmetic.
       required: [bucket_start, bucket_end, rxm, rxt, c29, sha3x]
       properties:
+        rxm_exact:
+          type: string
+          pattern: "^[0-9]+$"
+        rxm_unknown:
+          type: integer
+          minimum: 0
+          description: Number of missing observations. Omitted when zero.
+        rxt_exact:
+          type: string
+          pattern: "^[0-9]+$"
+        rxt_unknown:
+          type: integer
+          minimum: 0
+          description: Number of missing observations. Omitted when zero.
+        c29_exact:
+          type: string
+          pattern: "^[0-9]+$"
+        c29_unknown:
+          type: integer
+          minimum: 0
+          description: Number of missing observations. Omitted when zero.
+        sha3x_exact:
+          type: string
+          pattern: "^[0-9]+$"
+        sha3x_unknown:
+          type: integer
+          minimum: 0
+          description: Number of missing observations. Omitted when zero.
         bucket_start:
           type: integer
           format: int64
@@ -1038,19 +1163,15 @@ components:
           minimum: 0
         rxm:
           type: integer
-          format: int64
           minimum: 0
         rxt:
           type: integer
-          format: int64
           minimum: 0
         c29:
           type: integer
-          format: int64
           minimum: 0
         sha3x:
           type: integer
-          format: int64
           minimum: 0
 
     RewardPoolBucketRow:
@@ -1064,6 +1185,13 @@ components:
         pool-share`'s own top-N selection exactly.
       required: [bucket_start, bucket_end, pool_tag, reward]
       properties:
+        reward_exact:
+          type: string
+          pattern: "^[0-9]+$"
+        unknown:
+          type: integer
+          minimum: 0
+          description: Number of missing observations. Omitted when zero.
         bucket_start:
           type: integer
           format: int64
@@ -1076,7 +1204,6 @@ components:
           type: string
         reward:
           type: integer
-          format: int64
           minimum: 0
 
     ApiTipInfo:
@@ -1131,6 +1258,27 @@ components:
         failed_checkpoints:
           type: boolean
 
+    Readiness:
+      type: object
+      required: [status, index]
+      properties:
+        status:
+          type: string
+          enum: [verified, unavailable, empty, syncing, stale, quarantined]
+        index:
+          type: object
+          required: [initialized, start_height, height, hash, genesis_hash, revision, quarantined]
+          properties:
+            initialized: {type: boolean}
+            start_height: {type: integer, minimum: 0}
+            height: {type: integer, minimum: 0}
+            revision: {type: integer, minimum: 0}
+            hash: {type: string}
+            genesis_hash: {type: string}
+            accumulated_work: {type: string}
+            verified_at: {type: string, format: date-time}
+            quarantined: {type: boolean}
+
     ApiHealth:
       type: object
       required: [status, database]
@@ -1144,4 +1292,4 @@ components:
           enum: [reachable, degraded]
         error:
           type: string
-          description: Present only when database is "degraded" - describes the underlying query error.
+          description: Generic failure message when the database is degraded.

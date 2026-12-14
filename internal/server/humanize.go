@@ -69,3 +69,5 @@ func groupDigits(digits string) string {
 	}
 	return string(out)
 }
+
+func humanizeUint(n uint64) string { return groupDigits(strconv.FormatUint(n, 10)) }

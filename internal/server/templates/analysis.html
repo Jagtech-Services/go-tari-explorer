@@ -1,13 +1,19 @@
+{{define "title"}}Historical analysis · Tari explorer{{end}}
 {{define "content"}}
-<h2>Historical Analysis</h2>
-<p style="color:#888;">Server-rendered charts over height-bucketed block data. Pick a view:</p>
+<h2>Historical analysis</h2>
+<p>Explore indexed blocks by height. Each report includes a chart and a table of bucket values.</p>
+<h3>Network</h3>
 <ul>
-    <li><a href="/analysis/algo-distribution">Algo Distribution</a> - block count per pow-algo (RXM/RXT/C29/SHA3X) over height buckets.</li>
-    <li><a href="/analysis/pool-share">Pool Share</a> - block count per pool (top pools + "other"/"unknown") over height buckets. Own-pool/multi-node tag families (e.g. Jagtech) are merged into one series - see <a href="/analysis/pool-algo-breakdown">Pool Algo Breakdown</a>.</li>
-    <li><a href="/analysis/pool-algo-breakdown">Pool Algo Breakdown</a> - for a merged pool series from the pool-share mapping (?pool=), block count per pow-algo (RXM/RXT/C29/SHA3X) over height buckets.</li>
-    <li><a href="/analysis/block-time">Block Time</a> - median inter-block time over height buckets, plus mean/median/stddev/max summary.</li>
-    <li><a href="/analysis/difficulty">Difficulty</a> - average difficulty over height buckets (hashrate proxy).</li>
-    <li><a href="/analysis/rewards-by-algo">Rewards by Algo</a> - summed coinbase reward (XTM) per pow-algo (RXM/RXT/C29/SHA3X) over height buckets.</li>
-    <li><a href="/analysis/rewards-by-pool">Rewards by Pool</a> - summed coinbase reward (XTM) per pool (top pools + "other"/"unknown") over height buckets. Same own-pool tag-family merging as Pool Share.</li>
+    <li><a href="/analysis/algo-distribution">Algo distribution</a> — blocks by proof-of-work algorithm.</li>
+    <li><a href="/analysis/block-time">Block time</a> — median seconds between consecutive block timestamps, with summary statistics.</li>
+    <li><a href="/analysis/difficulty">Difficulty</a> — mean raw target for each algorithm on an independent scale.</li>
+</ul>
+<h3>Pools and rewards</h3>
+<p>Pool attribution is inferred from miner-supplied tags. Pool reports group known tag families and show the eight most frequent pools, plus other and unknown.</p>
+<ul>
+    <li><a href="/analysis/pool-share">Pool share</a> — number of blocks by pool.</li>
+    <li><a href="/analysis/pool-algo-breakdown">Pool algo breakdown</a> — one pool’s blocks by algorithm.</li>
+    <li><a href="/analysis/rewards-by-algo">Rewards by algo</a> — known coinbase rewards in XTM.</li>
+    <li><a href="/analysis/rewards-by-pool">Rewards by pool</a> — known coinbase rewards in XTM.</li>
 </ul>
 {{end}}

@@ -11,21 +11,8 @@ import (
 	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
 )
 
-// TestHandleBlocksList_AlgoGlanceCurrentDifficulty_SourcedFromTemplateSnapshots is the
-// regression guard for the front-page "Current block diff" column's data-source swap:
-// it seeds BOTH the old retrospective difficulty_snapshots table and the new
-// forward-looking template_difficulty_snapshots table with DISTINCT values for the
-// same algo/height, renders the actual front page through handleBlocksList (not just
-// the pure newAlgoGlanceRows helper), and asserts the rendered algo-glance row has
-// template_difficulty_snapshots' value in the "Current block diff" position and
-// difficulty_snapshots' value in the (separate, additive) "Last mined (recorded)"
-// position - proving handleBlocksList reads "current block diff" from the right
-// table, not just that both code paths compile. Unlike before the "Last mined
-// (recorded)"/"Last mined (real, TIP-004)" columns existed, difficulty_snapshots'
-// value is now LEGITIMATELY rendered on the page too (in its own column) - so this
-// test asserts on the exact rendered row shape (cell order/position) rather than a
-// blanket "value must never appear anywhere on the page", which would now be a false
-// positive.
+// Current targets must match the indexed tip. Stale retrospective samples
+// cannot override a mined target on the canonical branch.
 func TestHandleBlocksList_AlgoGlanceCurrentDifficulty_SourcedFromTemplateSnapshots(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
@@ -38,8 +25,9 @@ func TestHandleBlocksList_AlgoGlanceCurrentDifficulty_SourcedFromTemplateSnapsho
 
 	recordedAt := time.Now().UTC()
 
-	// Old retrospective table: must land in "Last mined (recorded)", not "Current
-	// block diff".
+	if err := d.UpsertBlock(ctx, db.Block{Height: 99, Hash: "aa", PowAlgo: "RXM", Difficulty: 33333}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.UpsertDifficultySnapshot(ctx, db.DifficultySnapshot{
 		Algo:       "RXM",
 		Height:     100,
@@ -53,9 +41,9 @@ func TestHandleBlocksList_AlgoGlanceCurrentDifficulty_SourcedFromTemplateSnapsho
 	if _, err := d.UpsertTemplateDifficultySnapshot(ctx, db.TemplateDifficultySnapshot{
 		Algo:             "RXM",
 		Height:           100,
-		TargetDifficulty: 22_222,
-		Reward:           1,
-		RecordedAt:       recordedAt,
+		TargetDifficulty: 22_222, ParentHash: "aa",
+		Reward:     1,
+		RecordedAt: recordedAt,
 	}); err != nil {
 		t.Fatalf("UpsertTemplateDifficultySnapshot: %v", err)
 	}
@@ -78,10 +66,7 @@ func TestHandleBlocksList_AlgoGlanceCurrentDifficulty_SourcedFromTemplateSnapsho
 	}
 	html := string(body)
 
-	// RXM's algo-glance row: Algo, Blocks, Diff, Current block diff (22,222 from
-	// template_difficulty_snapshots), Last mined recorded (11,111 from
-	// difficulty_snapshots), Last mined adjusted (— : no adjusted_difficulty seeded).
-	wantRow := "<tr><td>RXM</td><td>0</td><td>0.00</td><td>22,222</td><td>11,111</td><td>—</td></tr>"
+	wantRow := "<tr><td>RXM</td><td>1</td><td>33,333.00</td><td>22,222</td><td>33,333</td><td>—</td></tr>"
 	if !strings.Contains(html, wantRow) {
 		t.Errorf("expected rendered page to contain algo-glance row %q, body:\n%s", wantRow, html)
 	}
