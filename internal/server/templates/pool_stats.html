@@ -1,19 +1,76 @@
 {{define "title"}}Pool statistics · Tari explorer{{end}}
 {{define "content"}}
 <h2>Pool Stats</h2>
-{{if .Error}}
-<p style="color:#ff8080;">Failed to load pool stats: {{.Error}}</p>
+{{if .Disabled}}
+<p role="status">External pool reports are disabled on this explorer.</p>
+<p class="empty-note">Pool activity unavailable. Network tip and block history unavailable.</p>
 {{else}}
-<div class="stat-grid">
-    <div class="stat-card"><div class="label">Hash Rate</div><div class="value">{{.Stats.HashRateDisplay}}</div></div>
-    <div class="stat-card"><div class="label">Miners</div><div class="value">{{.Stats.Miners}}</div></div>
-    <div class="stat-card"><div class="label">Round Hashes</div><div class="value">{{.Stats.RoundHashesDisplay}}</div></div>
-    <div class="stat-card"><div class="label">Total Hashes</div><div class="value">{{.Stats.TotalHashesDisplay}}</div></div>
-    <div class="stat-card"><div class="label">Total Blocks Found</div><div class="value">{{.Stats.TotalBlocksFoundDisplay}}</div></div>
-    <div class="stat-card"><div class="label">Last Block Found</div><div class="value">#{{.Stats.LastBlockFound}}</div></div>
-    <div class="stat-card"><div class="label">Last Block Found At</div><div class="value">{{.Stats.LastBlockFoundTimeDisplay}}</div></div>
-    <div class="stat-card"><div class="label">Last Payment Run</div><div class="value">{{.Stats.LastPaymentDisplay}}</div></div>
+<p>{{if .Origin}}Reports from <strong>{{.Origin}}</strong>.{{else}}External pool reports.{{end}}
+The pool supplies these figures independently. Its chain or network may differ from this explorer’s index.</p>
+
+<section aria-labelledby="activity">
+<h3 id="activity">Pool activity</h3>
+{{with .Stats}}
+<div class="stat-grid pool-cards">
+    <div class="stat-card"><div class="label">Hash rate</div><div class="value">{{.HashRateDisplay}}</div></div>
+    <div class="stat-card"><div class="label">Miners</div><div class="value">{{.Miners}}</div></div>
+    <div class="stat-card"><div class="label">Round hashes</div><div class="value">{{.RoundHashesDisplay}}</div></div>
+    <div class="stat-card"><div class="label">Total hashes</div><div class="value">{{.TotalHashesDisplay}}</div></div>
+    <div class="stat-card"><div class="label">Total blocks found</div><div class="value">{{.TotalBlocksFoundDisplay}}</div></div>
+    <div class="stat-card"><div class="label">Last block found</div><div class="value">{{if .TotalBlocksFound}}#{{.LastBlockFound}}{{else}}—{{end}}</div></div>
+    <div class="stat-card"><div class="label">Last block time</div><div class="value">{{.LastBlockFoundTimeDisplay}}</div></div>
+    <div class="stat-card"><div class="label">Last payment run</div><div class="value">{{.LastPaymentDisplay}}</div></div>
 </div>
-<p style="color:#888;">Source: {{.BaseURL}}</p>
+{{else}}<p class="empty-note">Pool activity unavailable.</p>{{end}}
+</section>
+
+<section aria-labelledby="network">
+<h3 id="network">Network tip reported by the pool</h3>
+{{with .Network}}
+<div class="stat-grid pool-cards">
+    <div class="stat-card"><div class="label">Height</div><div class="value">{{humanizeUint .Height}}</div></div>
+    <div class="stat-card"><div class="label">Difficulty</div><div class="value">{{humanizeUint .Difficulty}}</div></div>
+    <div class="stat-card"><div class="label">Reported block value</div><div class="value">{{.ValueDisplay}}</div></div>
+    <div class="stat-card"><div class="label">Block time</div><div class="value">{{.Timestamp.Format "2006-01-02 15:04:05 UTC"}}</div></div>
+</div>
+<p>Tip hash <code>{{.Hash}}</code></p>
+<p>Report expires {{.ExpiresAt.Format "2006-01-02 15:04:05 UTC"}}. Reload to check for an update.</p>
+{{else}}<p class="empty-note">Network report unavailable or expired.</p>{{end}}
+</section>
+
+<section aria-labelledby="recent">
+<h3 id="recent">Recent pool blocks</h3>
+{{if .Blocks}}
+<p>Latest {{len .Blocks}} reported blocks, newest first. Validity and unlock status come from the pool.
+Pool times can differ from block header times.</p>
+{{template "table-hint"}}
+<div class="table-scroll" role="region" aria-label="Reported blocks" tabindex="0">
+<table>
+    <thead><tr>
+        <th scope="col">Height</th><th scope="col">Pool time (UTC)</th><th scope="col">Mode</th>
+        <th scope="col">Reported value</th><th scope="col">Difficulty</th><th scope="col">Shares</th>
+        <th scope="col">Valid</th><th scope="col">Unlocked</th><th scope="col">Hash</th>
+    </tr></thead>
+    <tbody>
+    {{range .Blocks}}
+    <tr>
+        <td>{{.Height}}</td>
+        <td>{{.Timestamp.Format "2006-01-02 15:04:05.000"}}</td>
+        <td>{{.Mode}}</td>
+        <td>{{.ValueDisplay}}</td>
+        <td>{{humanizeUint .Difficulty}}</td>
+        <td>{{humanizeUint .Shares}}</td>
+        <td>{{if .Valid}}Yes{{else}}No{{end}}</td>
+        <td>{{if .Unlocked}}Yes{{else}}No{{end}}</td>
+        <td><details class="pool-hash"><summary>View hash for #{{.Height}}</summary><code>{{.Hash}}</code></details></td>
+    </tr>
+    {{end}}
+    </tbody>
+</table>
+</div>
+{{else if eq .Blocks nil}}<p class="empty-note">Pool block history unavailable.</p>
+{{else}}<p class="empty-note">The pool reported no recent blocks.</p>{{end}}
+</section>
+<p>JSON · <a href="/api/pool-stats">Pool activity</a> · <a href="/api/pool-network">Network tip</a> · <a href="/api/pool-blocks">Recent blocks</a></p>
 {{end}}
 {{end}}

@@ -51,7 +51,7 @@ func assertJSONContentType(t *testing.T, rec *httptest.ResponseRecorder) {
 // file's per-algo/per-pool/per-difficulty analysis-route tests).
 func seedBlockFull(t *testing.T, d *db.DB, height uint64, powAlgo string, poolTag *string, difficulty uint64) {
 	t.Helper()
-	err := d.UpsertBlock(context.Background(), db.Block{
+	err := publishFixture(context.Background(), d, db.Block{
 		Height:            height,
 		Hash:              fmt.Sprintf("%064x", height+1),
 		PrevHash:          fmt.Sprintf("%064x", height),
@@ -156,9 +156,9 @@ func TestHandleAPIBlocks_LimitClampedToMax(t *testing.T) {
 
 func TestHandleAPIBlocks_BeforeParam(t *testing.T) {
 	d := openTestDB(t)
-	seedBlock(t, d, 10)
+	seedBlock(t, d, 19)
 	seedBlock(t, d, 20)
-	seedBlock(t, d, 30)
+	seedBlock(t, d, 21)
 
 	s, err := New(d, nil, "", nil, nil)
 	if err != nil {
@@ -170,8 +170,8 @@ func TestHandleAPIBlocks_BeforeParam(t *testing.T) {
 	s.Handler().ServeHTTP(rec, req)
 
 	blocks := decodeJSON[[]db.Block](t, rec)
-	if len(blocks) != 1 || blocks[0].Height != 10 {
-		t.Fatalf("blocks = %+v, want just height 10 (strictly below before=20)", blocks)
+	if len(blocks) != 1 || blocks[0].Height != 19 {
+		t.Fatalf("blocks = %+v, want just height 19 (strictly below before=20)", blocks)
 	}
 }
 
@@ -244,17 +244,12 @@ func TestHandleAPIBlocks_EmptyResultIsEmptyArrayNotNull(t *testing.T) {
 
 func TestHandleAPIBlockDetail_HappyPath(t *testing.T) {
 	d := openTestDB(t)
-	seedBlock(t, d, 500)
-	ctx := context.Background()
-	if err := d.ReplaceKernelsForBlock(ctx, 500, []db.Kernel{
+	if err := publishChildren(t.Context(), d, db.Block{Height: 500, Hash: "fixture", PowAlgo: "RXM"}, []db.Kernel{
 		{BlockHeight: 500, Index: 0, Fee: 123, Excess: []byte{0xaa}, ExcessSigNonce: []byte{0xbb}, ExcessSigSignature: []byte{0xcc}, Hash: []byte{0xdd}},
-	}); err != nil {
-		t.Fatalf("ReplaceKernelsForBlock: %v", err)
-	}
-	if err := d.ReplaceOutputsForBlock(ctx, 500, []db.Output{
+	}, []db.Output{
 		{BlockHeight: 500, Index: 0, OutputType: 1, Commitment: []byte{0xee}},
 	}); err != nil {
-		t.Fatalf("ReplaceOutputsForBlock: %v", err)
+		t.Fatalf("publishChildren: %v", err)
 	}
 
 	s, err := New(d, nil, "", nil, nil)
@@ -456,13 +451,13 @@ func TestHandleAPIAnalysisDifficulty_NullForNoData(t *testing.T) {
 func TestHandleAPIAnalysisRewardsByAlgo_RawMicroMinotari(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
-	if err := d.UpsertBlock(ctx, db.Block{
+	if err := publishFixture(ctx, d, db.Block{
 		Height: 2000, Hash: "aa", PrevHash: "bb",
 		OutputMr: []byte{}, BlockOutputMr: []byte{}, KernelMr: []byte{}, InputMr: []byte{},
 		TotalKernelOffset: []byte{}, TotalScriptOffset: []byte{}, ValidatorNodeMr: []byte{}, PowData: []byte{},
 		PowAlgo: "RXM", RewardMicroMinotari: 5_000_000,
 	}); err != nil {
-		t.Fatalf("UpsertBlock: %v", err)
+		t.Fatalf("publishFixture: %v", err)
 	}
 
 	s, err := New(d, nil, "", nil, nil)
@@ -582,13 +577,13 @@ func TestHandleAPIAnalysisRewardsByPool_HappyPath(t *testing.T) {
 	d := openTestDB(t)
 	ctx := context.Background()
 	tag := "WUFJagtechE0"
-	if err := d.UpsertBlock(ctx, db.Block{
+	if err := publishFixture(ctx, d, db.Block{
 		Height: 6000, Hash: "aa", PrevHash: "bb",
 		OutputMr: []byte{}, BlockOutputMr: []byte{}, KernelMr: []byte{}, InputMr: []byte{},
 		TotalKernelOffset: []byte{}, TotalScriptOffset: []byte{}, ValidatorNodeMr: []byte{}, PowData: []byte{},
 		PowAlgo: "RXM", PoolTag: &tag, RewardMicroMinotari: 1_000_000,
 	}); err != nil {
-		t.Fatalf("UpsertBlock: %v", err)
+		t.Fatalf("publishFixture: %v", err)
 	}
 
 	s, err := New(d, nil, "", nil, nil)

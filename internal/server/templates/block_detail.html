@@ -1,10 +1,11 @@
 {{define "title"}}Block {{.Block.Height}} · Tari explorer{{end}}
 {{define "content"}}
 <h2>Block {{.Block.Height}}</h2>
-<table>
+{{template "coverage" .State}}
+<table class="metadata" aria-label="Block details">
     <tr><th>Height</th><td>{{.Block.Height}}</td></tr>
     <tr><th>Hash</th><td>{{.Block.Hash}}</td></tr>
-    <tr><th>Prev Hash</th><td>{{if .PrevHeight}}<a href="/blocks/{{.PrevHeight}}">{{.Block.PrevHash}}</a>{{else}}{{.Block.PrevHash}} (outside indexed coverage){{end}}</td></tr>
+    <tr><th>Prev Hash</th><td>{{if .PrevHeight}}<a href="/blocks/{{.PrevHeight}}">{{.Block.PrevHash}}</a>{{else if .Block.Height}}{{.Block.PrevHash}} (outside indexed coverage){{else}}Genesis block (no parent){{with .Block.PrevHash}}<br>{{.}}{{end}}{{end}}</td></tr>
     <tr><th>Timestamp</th><td>{{.Block.TimeString}}</td></tr>
     <tr><th>PoW Algo</th><td>{{.Block.PowAlgo}}</td></tr>
     <tr><th>Target difficulty</th><td>{{.Block.RawTarget}}</td></tr>
@@ -16,8 +17,10 @@
     <tr><th>Pool</th><td class="{{.Block.PoolCSSClass}}">{{.Block.PoolDisplay}}</td></tr>
 </table>
 
-<h3>Kernels</h3>
+{{if or .Kernels .Outputs}}{{template "table-hint"}}{{end}}
+<h3 id="kernels">Kernels</h3>
 {{if .Kernels}}
+<div class="table-scroll" role="region" aria-labelledby="kernels" tabindex="0">
 <table>
     <thead>
     <tr><th>#</th><th>Fee</th><th>Features</th><th>Lock Height</th><th>Excess Signature</th></tr>
@@ -29,20 +32,23 @@
         <td>{{.FeeXTM}}</td>
         <td>{{.Features}}</td>
         <td>{{.LockHeight}}</td>
-        <td class="hex-cell"><a href="/search?q={{.ExcessSigHex}}" title="{{.ExcessSigHex}}">{{.ExcessSigHexShort}}</a> <a href="/tx-state?excess_sig={{.ExcessSigHex}}" class="tx-state-link">check status</a></td>
+        <td class="hex-cell"><a href="/search?q={{.ExcessSigHex}}" title="{{.ExcessSigHex}}">{{.ExcessSigHexShort}}</a>{{if $.CanCheckTx}} <a href="/tx-state?excess_sig={{.ExcessSigHex}}" class="tx-state-link" aria-label="Check status of kernel {{.Index}}">check status</a>{{end}}</td>
     </tr>
     {{end}}
     </tbody>
 </table>
+</div>
 {{else}}
 <p class="empty-note">No kernels in this block.</p>
 {{end}}
 
-<h3>Outputs</h3>
+<h3 id="outputs">Outputs</h3>
 {{if .Outputs}}
+<p>The suffix shows up to eight bytes after the first NUL. It does not identify a miner or affect pool attribution.</p>
+<div class="table-scroll" role="region" aria-labelledby="outputs" tabindex="0">
 <table>
     <thead>
-    <tr><th>#</th><th>Type</th><th>Maturity</th><th>Coinbase Extra</th><th>Commitment</th></tr>
+    <tr><th>#</th><th>Type</th><th>Maturity</th><th>Coinbase label</th><th>Instance suffix (hex)</th><th>Commitment</th></tr>
     </thead>
     <tbody>
     {{range .Outputs}}
@@ -50,12 +56,14 @@
         <td>{{.Index}}</td>
         <td>{{.OutputTypeDisplay}}</td>
         <td>{{.Maturity}}</td>
-        <td>{{.CoinbaseExtraDisplay}}</td>
+        <td>{{.CoinbaseLabelDisplay}}</td>
+        <td><code>{{with .CoinbaseSuffixDisplay}}{{.}}{{else}}—{{end}}</code></td>
         <td class="hex-cell"><a href="/search?q={{.CommitmentHex}}" title="{{.CommitmentHex}}">{{.CommitmentHexShort}}</a></td>
     </tr>
     {{end}}
     </tbody>
 </table>
+</div>
 {{else}}
 <p class="empty-note">No outputs in this block.</p>
 {{end}}

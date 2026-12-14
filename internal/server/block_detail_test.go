@@ -22,7 +22,7 @@ func TestHandleBlockDetail_RendersDifficultyRecordedAndAdjustedRows(t *testing.T
 	ctx := context.Background()
 
 	adjusted := uint64(320_000)
-	if err := d.UpsertBlock(ctx, db.Block{
+	if err := publishFixture(ctx, d, db.Block{
 		Height:             900,
 		Hash:               "aa",
 		PrevHash:           "bb",
@@ -38,7 +38,7 @@ func TestHandleBlockDetail_RendersDifficultyRecordedAndAdjustedRows(t *testing.T
 		Difficulty:         10_000,
 		AdjustedDifficulty: &adjusted,
 	}); err != nil {
-		t.Fatalf("UpsertBlock: %v", err)
+		t.Fatalf("publishFixture: %v", err)
 	}
 
 	s, err := New(d, nil, "", nil, nil)
@@ -76,7 +76,7 @@ func TestHandleBlockDetail_AdjustedDifficultyNilRendersNotYetCaptured(t *testing
 	d := openTestDB(t)
 	ctx := context.Background()
 
-	if err := d.UpsertBlock(ctx, db.Block{
+	if err := publishFixture(ctx, d, db.Block{
 		Height:            901,
 		Hash:              "cc",
 		PrevHash:          "dd",
@@ -92,7 +92,7 @@ func TestHandleBlockDetail_AdjustedDifficultyNilRendersNotYetCaptured(t *testing
 		Difficulty:        5_000,
 		// AdjustedDifficulty deliberately left nil/unset.
 	}); err != nil {
-		t.Fatalf("UpsertBlock: %v", err)
+		t.Fatalf("publishFixture: %v", err)
 	}
 
 	s, err := New(d, nil, "", nil, nil)
@@ -132,7 +132,7 @@ func TestHandleBlockDetail_RendersAchievedDifficultyRow(t *testing.T) {
 
 	adjusted := uint64(101_670)
 	achieved := uint64(193_350)
-	if err := d.UpsertBlock(ctx, db.Block{
+	if err := publishFixture(ctx, d, db.Block{
 		Height:             902,
 		Hash:               "ee",
 		PrevHash:           "ff",
@@ -149,7 +149,7 @@ func TestHandleBlockDetail_RendersAchievedDifficultyRow(t *testing.T) {
 		AdjustedDifficulty: &adjusted,
 		AchievedDifficulty: &achieved,
 	}); err != nil {
-		t.Fatalf("UpsertBlock: %v", err)
+		t.Fatalf("publishFixture: %v", err)
 	}
 
 	s, err := New(d, nil, "", nil, nil)
@@ -186,7 +186,7 @@ func TestHandleBlockDetail_AchievedDifficultyNilRendersNotYetCaptured(t *testing
 	d := openTestDB(t)
 	ctx := context.Background()
 
-	if err := d.UpsertBlock(ctx, db.Block{
+	if err := publishFixture(ctx, d, db.Block{
 		Height:            903,
 		Hash:              "11",
 		PrevHash:          "22",
@@ -202,7 +202,7 @@ func TestHandleBlockDetail_AchievedDifficultyNilRendersNotYetCaptured(t *testing
 		Difficulty:        1_000,
 		// AchievedDifficulty deliberately left nil/unset.
 	}); err != nil {
-		t.Fatalf("UpsertBlock: %v", err)
+		t.Fatalf("publishFixture: %v", err)
 	}
 
 	s, err := New(d, nil, "", nil, nil)

@@ -25,9 +25,8 @@ func TestHandleBlocksList_AlgoGlanceCurrentDifficulty_SourcedFromTemplateSnapsho
 
 	recordedAt := time.Now().UTC()
 
-	if err := d.UpsertBlock(ctx, db.Block{Height: 99, Hash: "aa", PowAlgo: "RXM", Difficulty: 33333}); err != nil {
-		t.Fatal(err)
-	}
+	// This sample predates publication. A running checkpoint would
+	// already reject a retrospective write for an unmined height.
 	if _, err := d.UpsertDifficultySnapshot(ctx, db.DifficultySnapshot{
 		Algo:       "RXM",
 		Height:     100,
@@ -35,6 +34,10 @@ func TestHandleBlocksList_AlgoGlanceCurrentDifficulty_SourcedFromTemplateSnapsho
 		RecordedAt: recordedAt,
 	}); err != nil {
 		t.Fatalf("UpsertDifficultySnapshot: %v", err)
+	}
+
+	if err := publishFixture(ctx, d, db.Block{Height: 99, Hash: "aa", PowAlgo: "RXM", Difficulty: 33333}); err != nil {
+		t.Fatal(err)
 	}
 
 	// New forward-looking table: must be what "Current block diff" shows.

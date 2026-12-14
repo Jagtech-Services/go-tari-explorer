@@ -274,15 +274,22 @@ func Attribute(height uint64, rawAlgo uint64, hasOutputs, hasCoinbaseOutput, has
 	return attributeExtra(height, algo, txExtra)
 }
 
+// SplitExtra separates the raw label from the display-only instance suffix.
+// The first NUL is the delimiter. Suffix bytes are opaque, never a miner ID.
+func SplitExtra(extra []byte) (base []byte, suffix string) {
+	base, raw, _ := bytes.Cut(extra, []byte{0})
+	return base, hex.EncodeToString(raw[:min(len(raw), 8)])
+}
+
 // attributeExtra only uses the identified ASCII portion for a display label.
 // A suffix after NUL can be arbitrary bytes. Never delete individual bytes from
 // the label to manufacture an apparently valid name, or split a UTF-8 rune.
 // The original extra remains available on the output row.
 func attributeExtra(height uint64, algo PowAlgo, txExtra []byte) BlockAttribution {
-	base, suffix, _ := bytes.Cut(txExtra, []byte{0})
+	base, suffix := SplitExtra(txExtra)
 	result := BlockAttribution{
 		BlockHeight: height, PowAlgo: algo, RawExtra: printableOnly(txExtra),
-		InstanceSuffix: hex.EncodeToString(suffix[:min(len(suffix), 8)]),
+		InstanceSuffix: suffix,
 		Reason:         ReasonUnknownTxExtra,
 	}
 	name := string(base)

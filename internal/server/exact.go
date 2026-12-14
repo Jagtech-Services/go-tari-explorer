@@ -27,7 +27,8 @@ type apiKernel struct {
 }
 type apiOutput struct {
 	db.Output
-	MaturityExact uint64 `json:"maturity_exact,string"`
+	MaturityExact  uint64 `json:"maturity_exact,string"`
+	InstanceSuffix string `json:"instance_suffix,omitempty"`
 }
 type apiRewardAlgo struct {
 	db.RewardBucketRow

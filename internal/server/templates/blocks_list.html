@@ -1,16 +1,21 @@
 {{define "title"}}Blocks · Tari explorer{{end}}
 {{define "content"}}
 <h2>Blocks</h2>
-{{if .State.Initialized}}<p>Indexed heights {{.State.Start}}–{{.State.Height}} · {{indexStatus .State}} · <a href="/api/ready">Sync status</a></p>{{else}}<p>Index coverage has not been verified.</p>{{end}}
+{{template "coverage" .State}}
 
+{{if .Historical}}
+<p>Earlier blocks · <a href="/">Latest blocks</a></p>
+{{template "table-hint"}}
+{{else}}
 <h3>At a Glance &mdash; Last {{.RecentStats.SampleCount}} Blocks</h3>
+{{template "table-hint"}}
 
 <div class="glance-row">
     {{if .RecentStatsError}}
     <p style="color:#ff8080;">{{.RecentStatsError}}</p>
     {{else}}
     <div class="glance-pool-split">
-        <table class="glance-table">
+        <table class="glance-table" aria-label="Blocks by pool">
             <thead><tr><th>Pool</th><th>Blocks</th></tr></thead>
             <tbody>
             {{$toggle := true}}
@@ -22,7 +27,8 @@
             {{end}}
             </tbody>
         </table>
-        <table class="glance-table">
+        {{if gt (len .RecentStats.Pools) 1}}
+        <table class="glance-table" aria-label="Blocks by pool continued">
             <thead><tr><th>Pool</th><th>Blocks</th></tr></thead>
             <tbody>
             {{$toggle := true}}
@@ -34,8 +40,11 @@
             {{end}}
             </tbody>
         </table>
+        {{end}}
     </div>
+    <div class="table-scroll" role="region" aria-label="Targets by algorithm" tabindex="0">
     <table class="glance-table">
+        <caption>Mean and last mined targets use raw difficulty. Next templates include any adjustment and expire after 15 seconds.</caption>
         <thead><tr><th>Algo</th><th>Blocks</th><th>Mean target</th><th>Next template target</th><th>Last mined target</th><th>Last adjusted target</th></tr></thead>
         <tbody>
         {{range .AlgoGlance}}
@@ -43,6 +52,7 @@
         {{end}}
         </tbody>
     </table>
+    </div>
     {{end}}
 </div>
 
@@ -50,16 +60,21 @@
     {{if .MempoolStatsError}}
     <p style="color:#ff8080;">{{.MempoolStatsError}}</p>
     {{else}}
+    <div class="table-scroll" role="region" aria-label="Mempool statistics" tabindex="0">
     <table class="glance-table">
         <thead><tr><th>Unconfirmed</th><th>Reorg</th><th>Weight</th></tr></thead>
         <tbody>
         <tr><td>{{.MempoolStats.UnconfirmedTxs}}</td><td>{{.MempoolStats.ReorgTxs}}</td><td>{{.MempoolStats.UnconfirmedWeightDisplay}}</td></tr>
         </tbody>
     </table>
+    </div>
     {{end}}
     <p><a href="/mempool">Mempool details &raquo;</a></p>
 </div>
 
+{{end}}
+{{if .Blocks.Rows}}
+<div class="table-scroll" role="region" aria-label="Indexed blocks" tabindex="0">
 <table>
     <thead>
     <tr><th>Height</th><th>Hash</th><th>Timestamp</th><th>Algo</th><th>Target</th><th>Adjusted target</th><th>Kernels</th><th>Outputs</th><th>Pool</th></tr>
@@ -68,6 +83,19 @@
     {{template "rows" .Blocks}}
     </tbody>
 </table>
+</div>
+{{if or .Historical .Blocks.More}}
+<nav class="block-pages" aria-label="Block pages">
+    {{if .Historical}}
+        {{if .NewerBefore}}<a href="/?before={{.NewerBefore}}" rel="prev">Newer blocks</a>
+        {{else}}<a href="/" rel="prev">Latest blocks</a>{{end}}
+    {{end}}
+    {{if .Blocks.More}}{{template "older" .Blocks}}{{end}}
+</nav>
+{{end}}
+{{else}}
+<p>No indexed blocks in this range.</p>
+{{end}}
 {{end}}
 
 {{define "rows"}}
@@ -84,16 +112,16 @@
     <td class="{{.PoolCSSClass}}">{{.PoolDisplay}}</td>
 </tr>
 {{end}}
-{{if .More}}
+{{end}}
+
+{{define "older"}}
 {{$last := index .Rows (sub (len .Rows) 1)}}
-<tr id="load-more-row">
-    <td colspan="9">
-        <a href="/?before={{$last.Height}}" hx-get="/blocks/partial?before={{$last.Height}}"
-                hx-target="#load-more-row"
-                hx-swap="outerHTML">
-            Load more
-        </a>
-    </td>
-</tr>
+<a href="/?before={{$last.Height}}" rel="next">Older blocks</a>
+{{end}}
+
+{{define "partial"}}
+{{template "rows" .}}
+{{if .More}}
+<tr id="load-more-row"><td colspan="9">{{template "older" .}}</td></tr>
 {{end}}
 {{end}}

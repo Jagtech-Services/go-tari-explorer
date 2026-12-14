@@ -3,17 +3,17 @@
 <h2>{{.Title}}</h2>
 <nav><a href="/analysis">All reports</a>{{if eq .Title "Pool Share"}} · <a href="/analysis/pool-algo-breakdown">Pool algo breakdown</a>{{end}}{{if .Rewards}} · <a href="/analysis/rewards-by-algo">Rewards by algo</a> · <a href="/analysis/rewards-by-pool">Rewards by pool</a>{{end}}</nav>
 <p role="status">Index {{.IndexStatus}}{{if .Index.Initialized}} · heights {{.Index.Start}} to {{.Index.Height}} · revision {{.Index.Revision}}{{end}}</p>
-<form class="search-form" method="get" style="display:flex;flex-wrap:wrap;gap:1rem;align-items:center">
-    <label>Bucket size <input required type="number" name="bucket_size" value="{{.Params.BucketSize}}" min="1" style="width:8rem"></label>
-    <label>From <input required type="number" name="from" value="{{.Params.From}}" min="0" style="width:10rem"></label>
-    <label>To <input required type="number" name="to" value="{{.Params.To}}" min="0" style="width:10rem"></label>
+<form class="search-form" method="get" autocomplete="off" style="display:flex;flex-wrap:wrap;gap:1rem;align-items:center">
+    <label>Heights per bucket <input required type="number" name="bucket_size" value="{{.Params.BucketSize}}" min="1" style="width:8rem"></label>
+    <label>From height <input required type="number" name="from" value="{{.Params.From}}" min="0" style="width:10rem"></label>
+    <label>To height <input required type="number" name="to" value="{{.Params.To}}" min="0" style="width:10rem"></label>
     {{if .Pool}}
     <label>Pool <input required name="pool" value="{{.Pool}}" list="pools"></label>
     <datalist id="pools">{{range .PoolOptions}}<option value="{{.}}">{{.}}</option>{{end}}</datalist>
     {{end}}
     <button type="submit">Update</button>
 </form>
-<p>Choose up to 500,000 heights and 1,000 buckets. Bounds include both endpoints. Only indexed blocks in the selected range contribute. The first and last buckets may be partial.</p>
+<p>Choose up to 500,000 heights and 1,000 buckets. Only indexed blocks in the selected range contribute. The first and last buckets may be partial.</p>
 {{if .Difficulty}}
 <p>Each panel shows the mean of known raw targets for one algorithm on its own scale. Gaps and n/a indicate no observed value.</p>
 {{else if .Rewards}}
@@ -22,6 +22,7 @@
 <p>Enter a canonical pool name, a tag as listed in pool share or unknown for unattributed blocks. Attribution is inferred from miner-supplied tags.</p>
 {{end}}
 {{if .Summary}}<p>The chart shows median seconds between each block and its linked predecessor. The predecessor may be outside the selected range. A missing or mismatched predecessor contributes no sample.</p>{{end}}
+<p id="report-range">Report range · heights {{humanizeUint .Params.From}} to {{humanizeUint .Params.To}} inclusive · {{humanizeUint .Params.BucketSize}} {{if eq .Params.BucketSize 1}}height{{else}}heights{{end}} per bucket{{with .Pool}} · Pool {{.}}{{end}}</p>
 {{if .Table.Rows}}
 {{with .Summary}}
 <div class="stat-grid">
@@ -33,10 +34,10 @@
 </div>
 {{end}}
 <p><a href="#values">Skip to values</a> · Scroll horizontally to see the full chart on small screens.</p>
-<div role="region" aria-label="Chart" tabindex="0" style="overflow:auto">
+<div role="region" aria-label="Chart" aria-describedby="report-range" tabindex="0" style="overflow:auto">
     <img src="{{.ImgSrc}}" alt="{{.Title}} by bucket start height. Values are listed below." style="display:block;width:100%;max-width:1168px;min-width:880px">
 </div>
-<div id="values" role="region" aria-label="Bucket values" tabindex="0" style="overflow:auto;max-height:32rem">
+<div id="values" role="region" aria-label="Bucket values" aria-describedby="report-range" tabindex="0" style="overflow:auto;max-height:32rem">
 <table>
     <caption>{{.Title}} by bucket start height. Buckets without indexed blocks are excluded from the table.</caption>
     <thead><tr>{{range .Table.Columns}}<th scope="col">{{.}}</th>{{end}}</tr></thead>

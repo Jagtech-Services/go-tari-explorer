@@ -1,36 +1,12 @@
-// Package txsearch implements the explorer's transaction search: given a single query
-// string (typically pasted by a user - a kernel excess signature, a UTXO commitment,
-// or a payment-reference hex), it tries to resolve which block (if any) contains a
-// matching kernel or output, and separately exposes a live "check right now"
-// transaction-state lookup.
+// Package txsearch looks up mined transaction identifiers in PostgreSQL and
+// falls back to a live Tari node after an index miss. Only the separate
+// CheckTransactionState call checks for pending transactions.
 //
-// Strategy: try the already-indexed Postgres tables first (internal/db's `kernels` and
-// `outputs`), then fall back to the base node's live GRPC search RPCs
-// (SearchKernels/SearchUtxos/SearchPaymentReferences via internal/nodeclient) if
-// nothing local matched. The indexed path is chosen first purely for latency - it's an
-// equality-indexed lookup against Postgres, versus a live GRPC call that has to walk
-// chain state on the node side - not because the indexed data is considered more
-// authoritative. A transaction that exists on-chain but hasn't been (re)indexed yet
-// (e.g. mempool-only, or the indexer is behind the tip) will only show up via the live
-// fallback, which is also why TransactionState (see CheckTransactionState) is *never*
-// answered from the index: "is this mempool or mined" is explicitly a live-only
-// question.
-//
-// Query-shape detection: inputs are hex-decoded (an optional "0x" prefix is stripped);
-// non-hex input is reported as not found rather than erroring, since a search box is
-// expected to receive garbage. The decoded byte length then picks a lookup family:
-//   - 32 bytes (64 hex chars): ambiguous between a kernel excess-signature *scalar*
-//     alone (Signature.signature, ignoring the nonce), a UTXO commitment, and a
-//     payment-reference hash - all three are 32-byte values in this protocol. Rather
-//     than trying to disambiguate blindly, all three lookup strategies are attempted in
-//     sequence (indexed kernel-by-signature-scalar, indexed output-by-commitment, live
-//     SearchUtxos, live SearchPaymentReferences) and the first hit wins.
-//   - 64 bytes (128 hex chars): unambiguously a full Signature (32-byte public_nonce +
-//     32-byte signature scalar, concatenated), since that's the only field in this
-//     protocol's search surface built by joining two 32-byte values. Tried as an
-//     indexed exact kernel lookup, then a live SearchKernels call.
-//   - any other length: reported not found - none of the supported search fields are
-//     that size.
+// A 64-byte query is a full kernel signature (public nonce and scalar).
+// A 32-byte query may be an indexed scalar, output commitment or payment
+// reference. After both indexed lookups miss, the live checks cover unspent
+// commitments and payment references. A single live match is marked partial
+// when the other RPC failed. A miss describes only the sources consulted.
 package txsearch
 
 import (
@@ -39,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"github.com/jackc/pgx/v5"
@@ -64,15 +41,16 @@ const (
 	SourceLive    Source = "live"
 )
 
-// Result is the outcome of a single Search call. Found is false (and every other
-// field zero) when nothing matched anywhere.
+// Result distinguishes a miss from a positive match with incomplete
+// coverage of the other live query type.
 type Result struct {
 	Query       string
 	Found       bool
+	Partial     bool
 	Kind        Kind
 	Source      Source
 	BlockHeight uint64
-	BlockHash   string // hex-encoded, when known (always known for live results; indexed results are resolved by the caller via db.GetBlock if needed)
+	BlockHash   string // Hex creation hash. Omitted for indexed results.
 
 	Kernel           *db.Kernel
 	Output           *db.Output
@@ -113,11 +91,13 @@ func New(dbSearcher DBSearcher, nodeSearcher NodeSearcher) *Searcher {
 // decodeQuery strips a leading "0x"/"0X" prefix and hex-decodes the rest.
 func decodeQuery(query string) ([]byte, error) {
 	q := strings.TrimSpace(query)
-	q = strings.TrimPrefix(strings.TrimPrefix(q, "0x"), "0X")
+	if strings.HasPrefix(q, "0x") || strings.HasPrefix(q, "0X") {
+		q = q[2:]
+	}
 	return hex.DecodeString(q)
 }
 
-var ErrAmbiguous = errors.New("txsearch: ambiguous live result")
+var ErrAmbiguous = errors.New("txsearch: ambiguous result")
 
 // ValidQuery reports whether a hex query has a supported binary shape.
 func ValidQuery(q string) bool {
@@ -128,10 +108,18 @@ func ValidQuery(q string) bool {
 	return err == nil && (len(b) == 32 || len(b) == 64)
 }
 
-// Search resolves query per the package doc's strategy above. A non-hex or
-// unsupported-length query, or a hex value that matches nothing, all come back as
-// Result{Found: false} (not an error) - only genuine lookup failures (a DB error other
-// than "not found", or every configured node host failing) are returned as errors.
+// ValidSignature accepts only the complete nonce followed by its scalar.
+func ValidSignature(q string) bool {
+	if len(q) > 130 {
+		return false
+	}
+	b, err := decodeQuery(q)
+	return err == nil && len(b) == 64
+}
+
+// Search treats malformed identifiers as misses. Public handlers should
+// use ValidQuery before calling it. Lookup failures, contradictory evidence
+// and ambiguous matches return errors.
 func (s *Searcher) Search(ctx context.Context, query string) (Result, error) {
 	notFound := Result{Query: query}
 
@@ -154,49 +142,69 @@ func (s *Searcher) Search(ctx context.Context, query string) (Result, error) {
 // reference, per the package doc.
 func (s *Searcher) search32(ctx context.Context, query string, raw []byte) (Result, error) {
 	if s.DB != nil {
-		if k, err := s.DB.FindKernelByExcessSigSignature(ctx, raw); err == nil {
+		k, kErr := s.DB.FindKernelByExcessSigSignature(ctx, raw)
+		if kErr != nil && !errors.Is(kErr, pgx.ErrNoRows) {
+			return Result{}, fmt.Errorf("txsearch: find kernel by signature: %w", kErr)
+		}
+		o, oErr := s.DB.FindOutputByCommitment(ctx, raw)
+		if oErr != nil && !errors.Is(oErr, pgx.ErrNoRows) {
+			return Result{}, fmt.Errorf("txsearch: find output by commitment: %w", oErr)
+		}
+		switch {
+		case kErr == nil && oErr == nil:
+			return Result{}, ErrAmbiguous
+		case kErr == nil:
 			return Result{Query: query, Found: true, Kind: KindKernel, Source: SourceIndexed, BlockHeight: k.BlockHeight, Kernel: &k}, nil
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return Result{}, fmt.Errorf("txsearch: find kernel by signature: %w", err)
-		}
-
-		if o, err := s.DB.FindOutputByCommitment(ctx, raw); err == nil {
+		case oErr == nil:
 			return Result{Query: query, Found: true, Kind: KindOutput, Source: SourceIndexed, BlockHeight: o.BlockHeight, Output: &o}, nil
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return Result{}, fmt.Errorf("txsearch: find output by commitment: %w", err)
 		}
 	}
-
-	if s.Node != nil {
-		blocks, utxoErr := s.Node.SearchUtxos(ctx, [][]byte{raw})
-		if utxoErr == nil && len(blocks) > 0 {
-			return liveResult(query, KindOutput, blocks)
-		}
-		refs, refErr := s.Node.SearchPaymentReferences(ctx, []string{hex.EncodeToString(raw)})
-		if refErr == nil && len(refs) > 0 {
-			if len(refs) != 1 {
-				return Result{}, ErrAmbiguous
-			}
-			if refs[0] == nil {
-				return Result{}, errors.New("txsearch: empty payment reference")
-			}
-			ref := refs[0]
-			return Result{
-				Query:            query,
-				Found:            true,
-				Kind:             KindPaymentReference,
-				Source:           SourceLive,
-				BlockHeight:      ref.GetBlockHeight(),
-				BlockHash:        hex.EncodeToString(ref.GetBlockHash()),
-				PaymentReference: ref,
-			}, nil
-		}
-		if err := errors.Join(utxoErr, refErr); err != nil {
-			return Result{}, fmt.Errorf("txsearch: incomplete live lookup: %w", err)
-		}
-
+	if s.Node == nil {
+		return Result{Query: query}, nil
 	}
 
+	// Reserve half the initial lookup budget for payment references in
+	// case SearchUtxos stalls.
+	utxoCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		utxoCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	blocks, utxoErr := s.Node.SearchUtxos(utxoCtx, [][]byte{raw})
+	key := hex.EncodeToString(raw)
+	refs, refErr := s.Node.SearchPaymentReferences(ctx, []string{key})
+	if utxoErr != nil {
+		blocks = nil
+	}
+	if refErr != nil {
+		refs = nil
+	}
+	if len(blocks) > 1 || len(refs) > 1 {
+		return Result{}, ErrAmbiguous
+	}
+	if len(refs) == 1 && !validReference(key, refs[0]) {
+		return Result{}, errors.New("txsearch: invalid payment reference")
+	}
+	if len(blocks) == 1 {
+		hit, err := liveResult(query, raw, KindOutput, blocks)
+		if err != nil {
+			return Result{}, err
+		}
+		if len(refs) == 1 {
+			return Result{}, ErrAmbiguous
+		}
+		hit.Partial = refErr != nil
+		return hit, nil
+	}
+	if len(refs) == 1 {
+		ref := refs[0]
+		return Result{Query: query, Found: true, Partial: utxoErr != nil, Kind: KindPaymentReference, Source: SourceLive,
+			BlockHeight: ref.GetBlockHeight(), BlockHash: hex.EncodeToString(ref.GetBlockHash()), PaymentReference: ref}, nil
+	}
+	if err := errors.Join(utxoErr, refErr); err != nil {
+		return Result{}, fmt.Errorf("txsearch: incomplete live lookup: %w", err)
+	}
 	return Result{Query: query}, nil
 }
 
@@ -220,7 +228,7 @@ func (s *Searcher) search64(ctx context.Context, query string, raw []byte) (Resu
 			return Result{}, fmt.Errorf("txsearch: live kernel lookup: %w", err)
 		}
 		if len(blocks) > 0 {
-			return liveResult(query, KindKernel, blocks)
+			return liveResult(query, raw, KindKernel, blocks)
 		}
 	}
 
@@ -228,13 +236,21 @@ func (s *Searcher) search64(ctx context.Context, query string, raw []byte) (Resu
 }
 
 // liveResult builds a Result from a live SearchKernels/SearchUtxos hit.
-func liveResult(query string, kind Kind, blocks []*tari_generated.HistoricalBlock) (Result, error) {
+func liveResult(query string, raw []byte, kind Kind, blocks []*tari_generated.HistoricalBlock) (Result, error) {
 	if len(blocks) != 1 {
 		return Result{}, ErrAmbiguous
 	}
-	header := blocks[0].GetBlock().GetHeader()
-	if header == nil || len(header.GetHash()) == 0 {
+	block := blocks[0].GetBlock()
+	header := block.GetHeader()
+	if !liveHeader(header) || block.GetBody() == nil {
 		return Result{}, errors.New("txsearch: incomplete block reference")
+	}
+	matches := matchingChildren(block.Body, raw, kind)
+	if matches == 0 {
+		return Result{}, errors.New("txsearch: returned block does not contain the requested identifier")
+	}
+	if matches > 1 {
+		return Result{}, ErrAmbiguous
 	}
 	return Result{
 		Query:       query,
@@ -285,9 +301,13 @@ func (s *Searcher) CheckTransactionState(ctx context.Context, excessSigHex strin
 		return TransactionStateResult{}, fmt.Errorf("txsearch: transaction state: %w", err)
 	}
 
+	if resp == nil {
+		return TransactionStateResult{}, errors.New("txsearch: missing transaction state")
+	}
 	label, ok := stateLabels[resp.GetResult()]
 	if !ok {
-		label = "UNKNOWN"
+		// UNKNOWN is a real on-wire observation (enum 0).
+		return TransactionStateResult{}, errors.New("txsearch: unsupported transaction state")
 	}
 	return TransactionStateResult{Query: excessSigHex, State: label}, nil
 }
