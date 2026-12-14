@@ -1,85 +1,69 @@
 # go-tari-explorer
 
-v1 of a Tari block explorer: indexes blocks from one or more Tari base-node GRPC hosts into Postgres (with pool attribution on each block's coinbase), and serves a minimal server-rendered HTML UI over that data. Part of the [`go-tari-*`](https://github.com/Snipa22?tab=repositories&q=go-tari) ecosystem maintained by [Snipa22](https://github.com/Snipa22), depending on [go-tari-grpc-lib](https://github.com/Snipa22/go-tari-grpc-lib) for the GRPC wrapper/generated protobuf types.
+A Tari base-layer explorer for MainNet, Esmeralda and LocalNet. A Go indexer follows a base node into PostgreSQL. A separate HTTP service serves HTML, PNG and JSON. Three optional pollers record observations that cannot all be recovered from the chain.
 
-This is a **foundational v1** — a working skeleton with real (not stubbed) core pieces: a real multi-host GRPC client with failover, a real pool-attribution parser (with tests against known real-world data), a real Postgres schema/indexer, and a real (if minimal) server-rendered UI. It is not the full eventual feature set — see "What's deliberately deferred" below.
+**Upgrading an existing deployment** — keep the old database intact. Migration 0012 quarantines pre-checkpoint rows. Rebuild into a fresh database and reconcile against a separate archival source before switching traffic. Read the [operator runbook](docs/operations.md) first.
 
-## Architecture
+## Start a fresh instance
 
-```
-cmd/indexer   -> internal/indexer -> internal/nodeclient (multi-host GRPC + failover)
-                                   -> internal/poolattr   (coinbase -> pool attribution)
-                                   -> internal/db         (Postgres upsert)
+Use Go 1.25 or newer, PostgreSQL 18 or 19 and a trusted Tari gRPC service. Create a separate empty database per network. Supply `TARI_EXPLORER_POSTGRES_DSN` via the process environment. Local defaults are for development. Each binary accepts `-help`.
 
-cmd/server    -> internal/server  -> internal/db         (Postgres read, paginated)
-```
-
-- **`internal/nodeclient`** — wraps `go-tari-grpc-lib/v3`'s generated `tari_generated.BaseNodeClient` with support for a *list* of base-node host:port targets and basic failover (try the next host on error, remember which host last worked). Deliberately bypasses go-tari-grpc-lib's `nodeGRPC` package, which holds its connection in an unexported package-level global unsafe for polling multiple hosts — see the doc comment in `nodeclient.go` for the full rationale.
-- **`internal/poolattr`** — rebuilds (not ports verbatim) the pool-attribution logic from `go-tari-grpc-lib/cmd/blockWinners/main.go` into a structured `BlockAttribution` struct (`BlockHeight`, `PowAlgo`, `PoolTag`, `RawExtra`, `IsOwnPool`) instead of a `fmt.Println` CLI report. Known pool prefixes (own tags `WUF*`, external pools like `pool.kryptex.com`, `LuckyPool`, `hash2coin`, etc.) live in a lookup table with a documented fallback bucket for anything unrecognized.
-- **`internal/db`** — Postgres access plus a small hand-rolled embedded-SQL migration runner (see "Migrations" below for why this isn't golang-migrate yet).
-- **`internal/indexer`** — walks blocks in batches, runs attribution, upserts into Postgres. Supports a one-shot `-mode=backfill` and a polling `-mode=follow` ("keep following the tip").
-- **`internal/server`** — `net/http` + `html/template`, HTMX (loaded from a CDN `<script>` tag, no separate JS build step) driving the blocks-list "load more" pagination, plus a pool-stats page (see below).
-- **`internal/poolstats`** — HTTP client for a mining pool's stats API, behind a small `PoolStatsProvider` interface so `internal/server` never depends on a specific backend's JSON shape. The current implementation (`HTTPClient`) talks to a nodejs-pool/node-cryptonote-pool-derived backend (live at `pool.rxt.tari.jagtech.io`) via `GET /api/pool/stats`. This backend is expected to be rebuilt/replaced over time (ties to a separate SupportXMR Go-rewrite effort) — swap in a new `PoolStatsProvider` implementation rather than growing `HTTPClient` to match a new shape.
-
-## Schema (v1, minimal-viable)
-
-Two tables (see `internal/db/migrations/0001_init.up.sql`):
-
-- `blocks` — `height` (PK), `hash`, `prev_hash`, `timestamp`, `pow_algo`, `difficulty`, `kernel_count`, `output_count`, `pool_tag` (nullable).
-- `block_kernels` — a per-block kernel-count/fee summary row, keyed on `block_height`. Not yet a full per-kernel table — extend incrementally as real transaction-detail pages are needed.
-- `template_difficulty_snapshots` (see `internal/db/migrations/0009_template_difficulty_snapshots.up.sql`) — one row per `(algo, height)` pair actually observed by `cmd/template-difficulty-poller` polling the base node's LIVE block-template RPC (`GetNewBlockTemplate`) once a second: `algo`, `height` (the NEXT block that algo's template targets, not yet mined), `target_difficulty`, `reward`, `recorded_at`. This is the forward-looking counterpart to the retrospective per-algo difficulty already implied by `blocks.difficulty` — it captures the target a miner faces *right now* for an unmined block, straight from the live daemon, rather than a value derived from already-indexed blocks.
-
-## Migrations
-
-Migrations are plain `.up.sql`/`.down.sql` files under `internal/db/migrations/`, embedded into the binary via `//go:embed` and applied by a small hand-rolled runner in `internal/db/db.go` (`DB.Migrate`) that tracks applied versions in a `schema_migrations` table. This intentionally avoids pulling in `golang-migrate` for what is currently a single `CREATE TABLE` migration — the files are already named in golang-migrate's `<version>_<name>.up.sql`/`.down.sql` convention, so swapping to it later (once down-migrations/dirty-state handling actually earns its keep) is a drop-in change, not a rewrite.
-
-## Configuration
-
-All config is env var / CLI flag driven with local-dev defaults — no hardcoded secrets, no required config file.
-
-| Setting | Flag | Env var | Default |
-|---|---|---|---|
-| Postgres DSN | `-postgres-dsn` | `TARI_EXPLORER_POSTGRES_DSN` | `postgres://tari_explorer:***@localhost:5432/tari_explorer?sslmode=disable` |
-| Base-node GRPC hosts (comma-separated) | `-base-node-grpc-hosts` | `TARI_EXPLORER_NODE_HOSTS` | `node-pool.tari.jagtech.io:18102` |
-| HTTP listen address (server only) | `-http-addr` | `TARI_EXPLORER_HTTP_ADDR` | `:8080` |
-| Pool stats API base URL (server only) | `-pool-stats-base-url` | `TARI_EXPLORER_POOL_STATS_BASE_URL` | `https://pool.rxt.tari.jagtech.io` |
-
-## Running locally
-
-```bash
-# 1. Postgres (any local instance works; the indexer/server both run migrations on startup)
-export TARI_EXPLORER_POSTGRES_DSN="postgres://tari_explorer:tari_explorer@localhost:5432/tari_explorer?sslmode=disable"
-
-# 2. One-shot backfill of the last 1000 blocks from the tip
-go run ./cmd/indexer -mode=backfill -from=<tip-1000>
-
-# 3. Or keep following the tip
-go run ./cmd/indexer -mode=follow -poll-interval=30s
-
-# 4. Serve the UI
-go run ./cmd/server -http-addr=:8080
+```sh
+export TARI_EXPLORER_NODE_HOSTS='archive-a.example:18142,archive-b.example:18142'
+export TARI_EXPLORER_NETWORK=0
+export TARI_EXPLORER_HTTP_ADDR=127.0.0.1:8080
+go build ./...
+go run ./cmd/indexer -mode=backfill -from=0
+go run ./cmd/indexer -mode=audit
+go run ./cmd/indexer -mode=follow
 ```
 
-Point `-base-node-grpc-hosts` (or `TARI_EXPLORER_NODE_HOSTS`) at a comma-separated list for redundancy, e.g. `node1.example.com:18102,node2.example.com:18102`.
+Replace the example hosts. For an intentional partial index, set `-from` to the first retained height and document that boundary. Backfill stops at a fixed tip. Follow catches up and checks the current head every 30 seconds. Run the server in a separate process with the same configuration.
 
-## Pool Stats page
+```sh
+go run ./cmd/server -read-only
+```
 
-`GET /pool-stats` renders pool-wide statistics (hash rate, connected miners, round hashes, total hashes/blocks found, last block/payment timestamps) fetched live from the configured pool stats backend (`-pool-stats-base-url` / `TARI_EXPLORER_POOL_STATS_BASE_URL`, default `https://pool.rxt.tari.jagtech.io`). A nav link to it is on every page.
+Open [blocks](http://127.0.0.1:8080/), [analysis](http://127.0.0.1:8080/analysis) or the [API reference](http://127.0.0.1:8080/api/docs). `-read-only` checks the schema and skips migrations. `-index-only` disables node and external pool calls, including live search. Indexed kernel and output search still work.
 
-This intentionally only surfaces pool-wide numbers — no per-miner/per-worker/per-address data is fetched, modeled, or displayed anywhere. Tari is MimbleWimble (no public address model), and no per-miner endpoint is confirmed to exist on the current backend; this is a deliberate scope boundary, not a gap to fill later without re-confirming a real endpoint first.
+## Commands
 
-`internal/poolstats.PoolStatsProvider` is the seam behind this page — the current nodejs-pool-derived `HTTPClient` implementation is expected to be swapped out over time as the backend it talks to gets rebuilt/replaced.
+| Command under `cmd/` | Purpose |
+|---|---|
+| `indexer` | Backfill, follow or audit a checkpoint. Follow defaults to a maximum automatic rollback of 100 blocks. |
+| `server` | Render block lists, details, search, transaction state, pool statistics, analysis, mempool and API routes. |
+| `template-difficulty-poller` | Refresh next-block targets per algorithm every second. Display requires the indexed parent and a sample within 15 seconds. |
+| `difficulty-poller` | Persist changed last-mined targets from the index every second. The homepage reads the latest canonical blocks directly. |
+| `mempool-poller` | Sample unconfirmed count, reorg count and weight every 30 seconds. |
+| `algobuckets` | Emit a local block-count report by height and algorithm. Check the interval first. |
+| `reattribute`, `reindex-rewards`, `backfill-adjusted-difficulty`, `backfill-achieved-difficulty` | Preview or apply a field-specific repair over already indexed heights. See [repair procedure](docs/operations.md#repairs). |
+| `devseed`, `devfakenode` | Development fixtures for individual pages. Keep separate from canonical databases. |
 
-## What's deliberately deferred (not in v1)
+## Data contract
 
-- Per-kernel/per-transaction detail beyond the `block_kernels` summary row.
-- Active health-checking of base-node hosts (failover is reactive — try the next host only on a failed call, not proactive).
-- `golang-migrate`-style down-migrations/dirty-state recovery (see "Migrations" above).
-- Pagination beyond simple height-cursor "load more" (no jump-to-page, no search).
-- Real difficulty lookups are best-effort per block via `GetNetworkDifficulty`; a failed lookup doesn't fail the whole block, it just leaves `difficulty = 0`.
-- Pool-stats page only surfaces `/api/pool/stats`; `/api/network/stats` and `/api/pool/blocks` (and the `finder` field on the latter, which is currently a hardcoded placeholder server-side) are not wired up yet.
-- No per-miner/per-worker/per-address pool data anywhere (privacy — Tari is MimbleWimble, no public address model; no such endpoint is confirmed to exist regardless).
+- One database tracks one genesis and a contiguous inclusive interval. The header, indexed kernels, outputs, orphan invalidation and checkpoint commit together. Block and report reads share a repeatable-read snapshot. The checkpoint revision can advance even when the tip height is unchanged.
+- The raw target comes from `GetNetworkDifficulty`. Its optional adjusted target includes backoff. The achieved difficulty is the header proof score. Next-template targets are forward-looking. Genesis has no historical target. Blank or unavailable observations stay distinct from measured values.
+- Rewards use the header amount in integer MicroMinotari, including fees. One XTM is 1,000,000 MicroMinotari. A zero reward is the compatibility sentinel for an unknown amount. Check `reward_known` and aggregate unknown counts before using totals. Amounts and targets with an `_exact` suffix are decimal strings for lossless JavaScript conversion.
+- Pool attribution uses all coinbase outputs. Missing, conflicting or invalid labels can yield an unattributed block. The original bytes are retained in outputs. Recognized aliases are grouped consistently. Miner tags are self-reported. External pool statistics describe a separate service.
+- `/search` accepts 64 hex characters for an indexed kernel scalar, commitment or live payment reference, or 128 for a full nonce and signature. A live-only result links to a local block only when the hash matches. `/tx-state` takes the full signature. A failure to query a source is presented separately from a miss.
+- `/analysis/{report}`, `/analysis/{report}.png` and `/api/analysis/{report}` share inclusive `from`, `to` and `bucket_size`. Explicit `to=0` selects genesis. The range is limited to 500,000 heights and 1,000 aligned buckets. Difficulty has four independent panels. The HTML page embeds the image produced from the same observations as its table.
+- Mempool history uses UTC RFC3339 timestamps with up to six fractional digits. The default window is 15 minutes. The maximum is 24 hours and 1,000 observations. Live stats and transactions are separate RPC observations. A list exceeding 1,000 transactions or 16 MiB is reported unavailable.
+- [OpenAPI](docs/openapi.yaml) is available as `/api/spec` or `/api/spec?format=json`. See `/api/health` for liveness, `/api/ready` for recent index verification and `/metrics` for operational gauges.
+
+## Verification
+
+Use disposable test databases only. Integration suites truncate tables. The [CI workflow](.github/workflows/ci.yml) creates isolated databases, lists the test DSN variables and fails on skipped tests. Packages sharing a database run serially.
+
+```sh
+go mod tidy -diff
+go build ./...
+go vet ./...
+gofmt -l .
+go test -race -p 1 -count=1 ./...
+```
+
+A local run without the test DSNs can skip integration coverage. Inspect the test events before accepting a result. See [contribution guidance](CONTRIBUTING.md).
 
 ## License
 
-MIT — see `LICENSE`.
+MIT — see [LICENSE](LICENSE).

@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,16 +19,48 @@ import (
 )
 
 func main() {
-	postgresDSN := flag.String("postgres-dsn", config.PostgresDSN(), "Postgres connection string (env: TARI_EXPLORER_POSTGRES_DSN)")
+	postgresDSN := config.PostgresDSNFlag(flag.CommandLine)
 	nodeHosts := flag.String("base-node-grpc-hosts", envOrJoin("TARI_EXPLORER_NODE_HOSTS", config.NodeGRPCHosts()), "Comma-separated list of base-node GRPC host:port targets")
-	mode := flag.String("mode", "follow", `Indexing mode: "backfill" (one-shot, requires -from/-to) or "follow" (default; keeps polling for new blocks)`)
-	from := flag.Uint64("from", 0, "Backfill mode: starting height (inclusive)")
+	mode := flag.String("mode", "follow", `Indexing mode: backfill, follow (default) or audit (read-only local consistency check)`)
+	from := flag.Uint64("from", 0, "Inclusive backfill start or first follow height on an empty database")
 	to := flag.Uint64("to", 0, "Backfill mode: ending height (inclusive). 0 (default) means \"current chain tip\"")
 	pollInterval := flag.Duration("poll-interval", 30*time.Second, "Follow mode: how often to check for new blocks")
+	network := flag.String("network", os.Getenv("TARI_EXPLORER_NETWORK"), "Expected Tari network byte, decimal (0 MainNet, 16 LocalNet, 38 Esmeralda)")
+	genesis := flag.String("genesis-hash", os.Getenv("TARI_EXPLORER_GENESIS_HASH"), "Trusted 64-character hex genesis hash. Set this or -network")
+	allow, err := nodeclient.AllowUnsyncedLocalNetFromEnv()
+	if err != nil {
+		log.Fatal(err)
+	}
+	allowLocal := flag.Bool("allow-unsynced-localnet", allow, "Allow a peerless LocalNet fixture only after checking its network byte")
+	depth := flag.Uint64("max-reorg-depth", indexer.DefaultMaxReorgDepth, "Maximum covered suffix to replace automatically (0 disables, maximum 1000)")
 	flag.Parse()
-
+	if *depth > indexer.MaxReorgDepthLimit || *pollInterval <= 0 {
+		log.Fatal("indexer: invalid reorg depth or polling interval")
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	database, err := db.Connect(ctx, *postgresDSN)
+	if err != nil {
+		log.Fatal("indexer: database connection failed")
+	}
+	defer database.Close()
+
+	if *mode == "audit" {
+		state, err := database.AuditCoverage(ctx)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("indexer: consistent local interval [%d,%d] hash=%s revision=%d", state.Start, state.Height, state.Hash, state.Revision)
+		return
+	}
+	if *mode != "backfill" && *mode != "follow" {
+		log.Fatal("indexer: unknown mode")
+	}
+	expected, err := nodeclient.ParseIdentity(*network, *genesis)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	hosts := config.ParseHostList(*nodeHosts)
 	node, err := nodeclient.New(hosts)
@@ -35,36 +68,31 @@ func main() {
 		log.Fatalf("indexer: %v", err)
 	}
 	defer node.Close()
-
-	database, err := db.Connect(ctx, *postgresDSN)
-	if err != nil {
-		log.Fatalf("indexer: %v", err)
-	}
-	defer database.Close()
+	node.ExpectedNetwork = expected
+	node.AllowUnsyncedLocalNet = *allowLocal
 
 	if err := database.Migrate(ctx); err != nil {
 		log.Fatalf("indexer: migrate: %v", err)
 	}
 
 	ix := indexer.New(node, database)
+	ix.GenesisHash = strings.ToLower(*genesis)
+	ix.MaxReorgDepth = *depth
+	ix.BootstrapHeight = *from
 
 	switch *mode {
 	case "backfill":
-		endHeight := *to
-		if endHeight == 0 {
-			tip, err := node.GetTipInfo(ctx)
-			if err != nil {
-				log.Fatalf("indexer: backfill: get tip info: %v", err)
-			}
-			endHeight = tip.GetMetadata().GetBestBlockHeight()
+		if *to == 0 {
+			err = ix.BackfillToTip(ctx, *from)
+		} else {
+			err = ix.Backfill(ctx, *from, *to)
 		}
-		log.Printf("indexer: backfilling heights %d-%d", *from, endHeight)
-		if err := ix.Backfill(ctx, *from, endHeight); err != nil {
+		if err != nil {
 			log.Fatalf("indexer: backfill: %v", err)
 		}
 		log.Printf("indexer: backfill complete")
 	case "follow":
-		log.Printf("indexer: following tip (poll interval %s) across hosts %v", *pollInterval, hosts)
+		log.Printf("indexer: following tip (poll interval %s, peers %d, maximum rollback %d)", *pollInterval, len(hosts), *depth)
 		if err := ix.Follow(ctx, *pollInterval); err != nil && ctx.Err() == nil {
 			log.Fatalf("indexer: follow: %v", err)
 		}

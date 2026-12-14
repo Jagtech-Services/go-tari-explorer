@@ -1,11 +1,4 @@
-// Package db provides the Postgres access layer for go-tari-explorer: a minimal, simple
-// embedded-SQL migration runner (no golang-migrate dependency - see Migrate below for
-// why) plus the query/upsert methods the indexer and HTTP server need against the
-// `blocks` / `block_kernels` tables.
-//
-// Schema is intentionally minimal-viable for v1 (see internal/db/migrations/0001_init.up.sql)
-// and is expected to grow incrementally as the explorer gains features - don't over-build
-// this layer ahead of what's actually needed yet.
+// Package db owns the PostgreSQL schema and the explorer’s canonical index.
 package db
 
 import (
@@ -13,12 +6,12 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
-	"log"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -36,11 +29,11 @@ type DB struct {
 func Connect(ctx context.Context, dsn string) (*DB, error) {
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		return nil, fmt.Errorf("db: connect: %w", err)
+		return nil, fmt.Errorf("db: invalid connection settings")
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("db: ping: %w", err)
+		return nil, fmt.Errorf("db: PostgreSQL connection unavailable")
 	}
 	return &DB{Pool: pool}, nil
 }
@@ -49,17 +42,28 @@ func (d *DB) Close() {
 	d.Pool.Close()
 }
 
-// Migrate applies every embedded *.up.sql migration that hasn't already been recorded in
-// schema_migrations, in filename order, each inside its own transaction. This is a
-// deliberately small hand-rolled runner instead of golang-migrate: v1 only has one
-// migration file and the whole point of "minimal-viable" here is not pulling in a full
-// migration framework (with its own CLI, source drivers, etc.) for what is currently a
-// single CREATE TABLE statement. If/when this schema grows enough that golang-migrate's
-// down-migrations/dirty-state tooling earns its keep, swap this runner for it - the
-// migrations/*.up.sql files are already named in golang-migrate's <version>_<name>.up.sql
-// convention so that swap would be a drop-in.
+// Migrate serializes the ledger check and each transactional migration across
+// processes. Never return a session holding the lock to the pool.
 func (d *DB) Migrate(ctx context.Context) error {
-	if _, err := d.Pool.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`); err != nil {
+	conn, err := d.Pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("db: acquire migration connection: %w", err)
+	}
+	defer conn.Release()
+	const migrationLock int64 = 0x544152494d494752
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, migrationLock); err != nil {
+		_ = conn.Conn().Close(context.Background())
+		return fmt.Errorf("db: lock migrations: %w", err)
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var unlocked bool
+		if err := conn.QueryRow(cleanup, `SELECT pg_advisory_unlock($1)`, migrationLock).Scan(&unlocked); err != nil || !unlocked {
+			_ = conn.Conn().Close(cleanup)
+		}
+	}()
+	if _, err := conn.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT now())`); err != nil {
 		return fmt.Errorf("db: migrate: create schema_migrations: %w", err)
 	}
 
@@ -73,7 +77,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 		version := strings.TrimSuffix(strings.TrimPrefix(entry, "migrations/"), ".up.sql")
 
 		var alreadyApplied bool
-		err := d.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&alreadyApplied)
+		err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = $1)`, version).Scan(&alreadyApplied)
 		if err != nil {
 			return fmt.Errorf("db: migrate: check %s: %w", version, err)
 		}
@@ -86,7 +90,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			return fmt.Errorf("db: migrate: read %s: %w", entry, err)
 		}
 
-		tx, err := d.Pool.Begin(ctx)
+		tx, err := conn.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("db: migrate: begin %s: %w", version, err)
 		}
@@ -102,7 +106,7 @@ func (d *DB) Migrate(ctx context.Context) error {
 			return fmt.Errorf("db: migrate: commit %s: %w", version, err)
 		}
 	}
-	return nil
+	return checkSchema(ctx, conn)
 }
 
 // Block is the row shape for the `blocks` table: a full decomposition of the real Tari
@@ -158,44 +162,39 @@ type Block struct {
 	// Block-level summary fields, derived from the block body (AggregateBody), not the
 	// header - pre-existing from 0001_init, unchanged by this decomposition.
 	PowAlgo     string  `json:"pow_algo"` // "RXM" | "RXT" | "C29" | "SHA3X" (see internal/poolattr)
-	Difficulty  int64   `json:"difficulty"`
+	Difficulty  uint64  `json:"difficulty"`
 	KernelCount int32   `json:"kernel_count"`
 	OutputCount int32   `json:"output_count"`
 	PoolTag     *string `json:"pool_tag"` // nil == unattributed
 
-	// RewardMicroMinotari is the coinbase output's minimum_value_promise (raw
-	// MicroMinotari, uint64 wire type) - see migrations/0008_reward_micro_minotari.up.sql
-	// for the full derivation and why 0 means "unknown" (BulletProofPlus-hidden), not
-	// "no reward". Zero for any block indexed before that migration until backfilled
-	// (see cmd/reindex-rewards) or for a block with no coinbase output at all.
+	// RewardMicroMinotari is the verified header subsidy plus fees. Legacy
+	// unknown values remain zero and are counted separately in aggregations.
 	RewardMicroMinotari uint64 `json:"reward_micro_minotari"`
-
-	// AdjustedDifficulty is the TIP-RFC-MT-0004 backoff-adjusted "real" target
-	// difficulty this block's proof of work actually had to beat
-	// (NetworkDifficultyResponse.GetAdjustedDifficulty(), see
-	// migrations/0010_adjusted_difficulty.up.sql for the full derivation and why this
-	// is nullable: nil means "not yet captured/backfilled", never "a real zero"). Nil
-	// for any block indexed before that migration until backfilled (see
-	// cmd/backfill-adjusted-difficulty) or if the configured base-node host predates
-	// the adjusted_difficulty proto field.
-	AdjustedDifficulty *int64 `json:"adjusted_difficulty"`
-
-	// AchievedDifficulty is the REAL proof-of-work difficulty this block's miner
-	// actually achieved (BlockHeaderResponse.GetDifficulty(), server-side sourced from
-	// acc_data.achieved_difficulty - see migrations/0011_achieved_difficulty.up.sql for
-	// the full derivation and why this is nullable: nil means "not yet
-	// captured/backfilled", never "a real zero"). Unlike Difficulty/AdjustedDifficulty
-	// above (both targets a block's PoW merely had to clear), this is the actual amount
-	// of hashing power produced for this specific block. Nil for any block indexed
-	// before that migration until backfilled (see cmd/backfill-achieved-difficulty) or
-	// if the GetHeaderByHash lookup for this block's hash failed at index time.
-	AchievedDifficulty *int64 `json:"achieved_difficulty"`
+	// AdjustedDifficulty is the target after consensus backoff. AchievedDifficulty
+	// is the proof score, not a hash rate. Missing observations stay nil.
+	AdjustedDifficulty *uint64 `json:"adjusted_difficulty"`
+	AchievedDifficulty *uint64 `json:"achieved_difficulty"`
 }
 
-// UpsertBlock inserts or updates a single block row, keyed on height. Used by the
-// indexer for both backfill and tip-follow modes.
+type executor interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+}
+type reader interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+// UpsertBlock is for isolated fixtures. Indexers must call Publish.
 func (d *DB) UpsertBlock(ctx context.Context, b Block) error {
-	_, err := d.Pool.Exec(ctx, `
+	return pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		if _, err := lockChain(ctx, tx, ChainState{}); err != nil {
+			return err
+		}
+		return upsertBlock(ctx, tx, b)
+	})
+}
+func upsertBlock(ctx context.Context, q executor, b Block) error {
+	_, err := q.Exec(ctx, `
 		INSERT INTO blocks (
 			height, hash, version, prev_hash, "timestamp",
 			output_mr, block_output_mr, kernel_mr, input_mr, total_kernel_offset, nonce,
@@ -224,13 +223,13 @@ func (d *DB) UpsertBlock(ctx context.Context, b Block) error {
 			validator_node_mr = EXCLUDED.validator_node_mr,
 			validator_node_size = EXCLUDED.validator_node_size,
 			pow_algo = EXCLUDED.pow_algo,
-			difficulty = EXCLUDED.difficulty,
+			difficulty = CASE WHEN blocks.hash = EXCLUDED.hash THEN COALESCE(NULLIF(EXCLUDED.difficulty,0),blocks.difficulty) ELSE EXCLUDED.difficulty END,
 			kernel_count = EXCLUDED.kernel_count,
 			output_count = EXCLUDED.output_count,
 			pool_tag = EXCLUDED.pool_tag,
-			reward_micro_minotari = EXCLUDED.reward_micro_minotari,
-			adjusted_difficulty = EXCLUDED.adjusted_difficulty,
-			achieved_difficulty = EXCLUDED.achieved_difficulty
+			reward_micro_minotari = CASE WHEN blocks.hash = EXCLUDED.hash THEN COALESCE(NULLIF(EXCLUDED.reward_micro_minotari,0),blocks.reward_micro_minotari) ELSE EXCLUDED.reward_micro_minotari END,
+			adjusted_difficulty = CASE WHEN blocks.hash = EXCLUDED.hash THEN COALESCE(EXCLUDED.adjusted_difficulty,blocks.adjusted_difficulty) ELSE EXCLUDED.adjusted_difficulty END,
+			achieved_difficulty = CASE WHEN blocks.hash = EXCLUDED.hash THEN COALESCE(EXCLUDED.achieved_difficulty,blocks.achieved_difficulty) ELSE EXCLUDED.achieved_difficulty END
 	`,
 		b.Height, b.Hash, b.Version, b.PrevHash, b.Timestamp,
 		nonNilBytes(b.OutputMr), nonNilBytes(b.BlockOutputMr), nonNilBytes(b.KernelMr), nonNilBytes(b.InputMr), nonNilBytes(b.TotalKernelOffset), b.Nonce,
@@ -273,7 +272,7 @@ func scanBlockRow(row pgx.Row, b *Block) error {
 // below beforeHeight (pass a very large value, e.g. math.MaxInt64, for the first page).
 // Used to drive the paginated / HTMX "load more" blocks-list page.
 func (d *DB) ListBlocks(ctx context.Context, beforeHeight int64, limit int) ([]Block, error) {
-	rows, err := d.Pool.Query(ctx, `
+	rows, err := d.reader(ctx).Query(ctx, `
 		SELECT `+blockColumns+`
 		FROM blocks
 		WHERE height < $1
@@ -298,8 +297,11 @@ func (d *DB) ListBlocks(ctx context.Context, beforeHeight int64, limit int) ([]B
 
 // GetBlock returns a single block by height, or pgx.ErrNoRows if it doesn't exist.
 func (d *DB) GetBlock(ctx context.Context, height uint64) (Block, error) {
+	return readBlock(ctx, d.reader(ctx), height)
+}
+func readBlock(ctx context.Context, q reader, height uint64) (Block, error) {
 	var b Block
-	err := scanBlockRow(d.Pool.QueryRow(ctx, `
+	err := scanBlockRow(q.QueryRow(ctx, `
 		SELECT `+blockColumns+`
 		FROM blocks
 		WHERE height = $1
@@ -317,7 +319,7 @@ func (d *DB) GetBlock(ctx context.Context, height uint64) (Block, error) {
 // empty. Used by the indexer to know where backfill should resume.
 func (d *DB) MaxIndexedHeight(ctx context.Context) (uint64, error) {
 	var max *uint64
-	err := d.Pool.QueryRow(ctx, `SELECT MAX(height) FROM blocks`).Scan(&max)
+	err := d.reader(ctx).QueryRow(ctx, `SELECT MAX(height) FROM blocks`).Scan(&max)
 	if err != nil {
 		return 0, fmt.Errorf("db: max indexed height: %w", err)
 	}
@@ -325,271 +327,6 @@ func (d *DB) MaxIndexedHeight(ctx context.Context) (uint64, error) {
 		return 0, nil
 	}
 	return *max, nil
-}
-
-// ReattributionCandidate is the narrow row shape cmd/reattribute needs to recompute a
-// block's pool_tag without pulling the full Block row (see BlocksInHeightRange) - just
-// enough to call poolattr.Attribute (PowAlgoRaw, OutputCount) plus the block's
-// currently-stored PoolTag to diff the recomputed result against.
-type ReattributionCandidate struct {
-	Height      uint64
-	PowAlgoRaw  uint64
-	PoolTag     *string
-	OutputCount int32
-}
-
-// reattributionCandidateColumns/scanReattributionCandidateRow mirror
-// blockColumns/scanBlockRow's pattern above, but for BlocksInHeightRange's narrower
-// column set.
-const reattributionCandidateColumns = `height, pow_algo_raw, pool_tag, output_count`
-
-func scanReattributionCandidateRow(row pgx.Row, c *ReattributionCandidate) error {
-	return row.Scan(&c.Height, &c.PowAlgoRaw, &c.PoolTag, &c.OutputCount)
-}
-
-// BlocksInHeightRange returns every block in [fromHeight, toHeight] (inclusive),
-// ordered by height ascending, with just the columns cmd/reattribute needs to recompute
-// pool_tag - deliberately narrower than GetBlock/ListBlocks (which scan the entire
-// Block struct) since that tool never touches any other column.
-func (d *DB) BlocksInHeightRange(ctx context.Context, fromHeight, toHeight uint64) ([]ReattributionCandidate, error) {
-	rows, err := d.Pool.Query(ctx, `
-		SELECT `+reattributionCandidateColumns+`
-		FROM blocks
-		WHERE height BETWEEN $1 AND $2
-		ORDER BY height ASC
-	`, fromHeight, toHeight)
-	if err != nil {
-		return nil, fmt.Errorf("db: blocks in height range: %w", err)
-	}
-	defer rows.Close()
-
-	var out []ReattributionCandidate
-	for rows.Next() {
-		var c ReattributionCandidate
-		if err := scanReattributionCandidateRow(rows, &c); err != nil {
-			return nil, fmt.Errorf("db: blocks in height range: scan: %w", err)
-		}
-		out = append(out, c)
-	}
-	return out, rows.Err()
-}
-
-// CoinbaseExtraForHeightRange returns a map of block_height -> coinbase_extra for every
-// COINBASE (output_type = 1, see migrations/0003_kernels_outputs.up.sql's output_type
-// comment) output row in [fromHeight, toHeight], in a single query per batch rather
-// than one query per block - cmd/reattribute is the only caller, and it needs this for
-// every block in a batch at once to avoid an N+1 query pattern. There should be at most
-// one coinbase output per block; if a height surprisingly has more than one, the first
-// one seen wins and a warning is logged rather than crashing - this mirrors
-// internal/indexer.indexBlock's own "first coinbase output found, break" loop.
-func (d *DB) CoinbaseExtraForHeightRange(ctx context.Context, fromHeight, toHeight uint64) (map[uint64][]byte, error) {
-	rows, err := d.Pool.Query(ctx, `
-		SELECT block_height, coinbase_extra
-		FROM outputs
-		WHERE output_type = 1 AND block_height BETWEEN $1 AND $2
-	`, fromHeight, toHeight)
-	if err != nil {
-		return nil, fmt.Errorf("db: coinbase extra for height range: %w", err)
-	}
-	defer rows.Close()
-
-	out := make(map[uint64][]byte)
-	for rows.Next() {
-		var height uint64
-		var extra []byte
-		if err := rows.Scan(&height, &extra); err != nil {
-			return nil, fmt.Errorf("db: coinbase extra for height range: scan: %w", err)
-		}
-		if _, seen := out[height]; seen {
-			log.Printf("db: coinbase extra for height range: height %d has more than one COINBASE output row; keeping the first one seen", height)
-			continue
-		}
-		out[height] = extra
-	}
-	return out, rows.Err()
-}
-
-// SetPoolTag updates just the pool_tag column for a single block, keyed on height.
-// Deliberately narrower than UpsertBlock (which would require - and overwrite - every
-// other column on the row); used by cmd/reattribute, which only ever needs to touch
-// this one derived column.
-func (d *DB) SetPoolTag(ctx context.Context, height uint64, poolTag *string) error {
-	_, err := d.Pool.Exec(ctx, `UPDATE blocks SET pool_tag = $1 WHERE height = $2`, poolTag, height)
-	if err != nil {
-		return fmt.Errorf("db: set pool tag for block %d: %w", height, err)
-	}
-	return nil
-}
-
-// SetRewardMicroMinotari updates just the reward_micro_minotari column for a single
-// block, keyed on height. Deliberately narrow (mirrors SetPoolTag's own rationale)
-// rather than requiring a full UpsertBlock; this is the only method
-// cmd/reindex-rewards touches, so a scoped backfill of this one derived column never
-// needs (or risks overwriting) any other column on the row.
-func (d *DB) SetRewardMicroMinotari(ctx context.Context, height uint64, rewardMicroMinotari uint64) error {
-	_, err := d.Pool.Exec(ctx, `UPDATE blocks SET reward_micro_minotari = $1 WHERE height = $2`, rewardMicroMinotari, height)
-	if err != nil {
-		return fmt.Errorf("db: set reward micro minotari for block %d: %w", height, err)
-	}
-	return nil
-}
-
-// SetAdjustedDifficulty updates just the adjusted_difficulty column for a single
-// block, keyed on height. Deliberately narrow (mirrors SetRewardMicroMinotari's own
-// rationale) rather than requiring a full UpsertBlock; this is the only method
-// cmd/backfill-adjusted-difficulty touches, so a scoped backfill of this one derived
-// column never needs (or risks overwriting) any other column on the row.
-// adjustedDifficulty is *int64 (not uint64) so callers can explicitly pass nil to
-// store SQL NULL - "not captured" (e.g. the base-node host didn't return the field) -
-// distinct from a real 0, matching this column's nullable-vs-zero-meaningful
-// convention (see migrations/0010_adjusted_difficulty.up.sql).
-func (d *DB) SetAdjustedDifficulty(ctx context.Context, height uint64, adjustedDifficulty *int64) error {
-	_, err := d.Pool.Exec(ctx, `UPDATE blocks SET adjusted_difficulty = $1 WHERE height = $2`, adjustedDifficulty, height)
-	if err != nil {
-		return fmt.Errorf("db: set adjusted difficulty for block %d: %w", height, err)
-	}
-	return nil
-}
-
-// AdjustedDifficultiesForHeightRange returns a map of height -> adjusted_difficulty
-// for every block in [fromHeight, toHeight] (inclusive) - the narrow read
-// cmd/backfill-adjusted-difficulty needs to diff a freshly-fetched-from-GRPC adjusted
-// difficulty value against what's currently stored, so it can log/skip a no-op update
-// (see SetAdjustedDifficulty) without pulling the full Block row (mirrors
-// RewardsForHeightRange's own narrower-than-GetBlock rationale for the same
-// reindex-tool use case). Unlike RewardsForHeightRange's map[uint64]uint64 (where 0 is
-// always a real, meaningful value), this returns map[uint64]*int64: a nil value means
-// the stored adjusted_difficulty is genuinely NULL ("not yet captured"), not a real 0 -
-// callers must treat nil and a pointer-to-0 as different states (see
-// AdjustedDifficultyChanged in cmd/backfill-adjusted-difficulty).
-func (d *DB) AdjustedDifficultiesForHeightRange(ctx context.Context, fromHeight, toHeight uint64) (map[uint64]*int64, error) {
-	rows, err := d.Pool.Query(ctx, `
-		SELECT height, adjusted_difficulty
-		FROM blocks
-		WHERE height BETWEEN $1 AND $2
-	`, fromHeight, toHeight)
-	if err != nil {
-		return nil, fmt.Errorf("db: adjusted difficulties for height range: %w", err)
-	}
-	defer rows.Close()
-
-	out := make(map[uint64]*int64)
-	for rows.Next() {
-		var height uint64
-		var adjustedDifficulty *int64
-		if err := rows.Scan(&height, &adjustedDifficulty); err != nil {
-			return nil, fmt.Errorf("db: adjusted difficulties for height range: scan: %w", err)
-		}
-		out[height] = adjustedDifficulty
-	}
-	return out, rows.Err()
-}
-
-// SetAchievedDifficulty updates just the achieved_difficulty column for a single
-// block, keyed on height. Deliberately narrow (mirrors SetAdjustedDifficulty's own
-// rationale) rather than requiring a full UpsertBlock; this is the only method
-// cmd/backfill-achieved-difficulty touches, so a scoped backfill of this one derived
-// column never needs (or risks overwriting) any other column on the row.
-// achievedDifficulty is *int64 (not uint64) so callers can explicitly pass nil to
-// store SQL NULL - "not captured" (e.g. the GetHeaderByHash lookup for this block's
-// hash failed) - distinct from a real 0, matching this column's
-// nullable-vs-zero-meaningful convention (see
-// migrations/0011_achieved_difficulty.up.sql).
-func (d *DB) SetAchievedDifficulty(ctx context.Context, height uint64, achievedDifficulty *int64) error {
-	_, err := d.Pool.Exec(ctx, `UPDATE blocks SET achieved_difficulty = $1 WHERE height = $2`, achievedDifficulty, height)
-	if err != nil {
-		return fmt.Errorf("db: set achieved difficulty for block %d: %w", height, err)
-	}
-	return nil
-}
-
-// AchievedDifficultiesForHeightRange returns a map of height -> achieved_difficulty
-// for every block in [fromHeight, toHeight] (inclusive) - the narrow read
-// cmd/backfill-achieved-difficulty needs to diff a freshly-fetched-from-GRPC achieved
-// difficulty value against what's currently stored, so it can log/skip a no-op update
-// (see SetAchievedDifficulty) without pulling the full Block row, mirroring
-// AdjustedDifficultiesForHeightRange's exact shape/rationale one column over. Returns
-// map[uint64]*int64, not map[uint64]uint64: a nil value means the stored
-// achieved_difficulty is genuinely NULL ("not yet captured"), not a real 0 - callers
-// must treat nil and a pointer-to-0 as different states.
-func (d *DB) AchievedDifficultiesForHeightRange(ctx context.Context, fromHeight, toHeight uint64) (map[uint64]*int64, error) {
-	rows, err := d.Pool.Query(ctx, `
-		SELECT height, achieved_difficulty
-		FROM blocks
-		WHERE height BETWEEN $1 AND $2
-	`, fromHeight, toHeight)
-	if err != nil {
-		return nil, fmt.Errorf("db: achieved difficulties for height range: %w", err)
-	}
-	defer rows.Close()
-
-	out := make(map[uint64]*int64)
-	for rows.Next() {
-		var height uint64
-		var achievedDifficulty *int64
-		if err := rows.Scan(&height, &achievedDifficulty); err != nil {
-			return nil, fmt.Errorf("db: achieved difficulties for height range: scan: %w", err)
-		}
-		out[height] = achievedDifficulty
-	}
-	return out, rows.Err()
-}
-
-// HashesForHeightRange returns a map of height -> hex-encoded block hash for every
-// block in [fromHeight, toHeight] (inclusive). cmd/backfill-achieved-difficulty uses
-// this to get each already-indexed block's hash straight out of Postgres (where it's
-// already stored, see Block.Hash) rather than re-fetching the full block via GRPC
-// (GetBlockByHeight) just to read its header hash back off the wire - the hash needed
-// to call internal/nodeclient.Client.GetHeaderByHash per block in the batch.
-func (d *DB) HashesForHeightRange(ctx context.Context, fromHeight, toHeight uint64) (map[uint64]string, error) {
-	rows, err := d.Pool.Query(ctx, `
-		SELECT height, hash
-		FROM blocks
-		WHERE height BETWEEN $1 AND $2
-	`, fromHeight, toHeight)
-	if err != nil {
-		return nil, fmt.Errorf("db: hashes for height range: %w", err)
-	}
-	defer rows.Close()
-
-	out := make(map[uint64]string)
-	for rows.Next() {
-		var height uint64
-		var hash string
-		if err := rows.Scan(&height, &hash); err != nil {
-			return nil, fmt.Errorf("db: hashes for height range: scan: %w", err)
-		}
-		out[height] = hash
-	}
-	return out, rows.Err()
-}
-
-// RewardsForHeightRange returns a map of height -> reward_micro_minotari for every
-// block in [fromHeight, toHeight] (inclusive) - the narrow read cmd/reindex-rewards
-// needs to diff a freshly-fetched-from-GRPC reward value against what's currently
-// stored, so it can log/skip a no-op update (see SetRewardMicroMinotari) without
-// pulling the full Block row (mirrors CoinbaseExtraForHeightRange's own
-// narrower-than-GetBlock rationale for the same reattribute/reindex-tool use case).
-func (d *DB) RewardsForHeightRange(ctx context.Context, fromHeight, toHeight uint64) (map[uint64]uint64, error) {
-	rows, err := d.Pool.Query(ctx, `
-		SELECT height, reward_micro_minotari
-		FROM blocks
-		WHERE height BETWEEN $1 AND $2
-	`, fromHeight, toHeight)
-	if err != nil {
-		return nil, fmt.Errorf("db: rewards for height range: %w", err)
-	}
-	defer rows.Close()
-
-	out := make(map[uint64]uint64)
-	for rows.Next() {
-		var height, reward uint64
-		if err := rows.Scan(&height, &reward); err != nil {
-			return nil, fmt.Errorf("db: rewards for height range: scan: %w", err)
-		}
-		out[height] = reward
-	}
-	return out, rows.Err()
 }
 
 // Kernel is the row shape for the `kernels` table: one row per
@@ -662,6 +399,9 @@ func (d *DB) ReplaceKernelsForBlock(ctx context.Context, blockHeight uint64, ker
 		return fmt.Errorf("db: replace kernels for block %d: begin: %w", blockHeight, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := lockChain(ctx, tx, ChainState{}); err != nil {
+		return err
+	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM kernels WHERE block_height = $1`, blockHeight); err != nil {
 		return fmt.Errorf("db: replace kernels for block %d: delete: %w", blockHeight, err)
@@ -692,6 +432,9 @@ func (d *DB) ReplaceOutputsForBlock(ctx context.Context, blockHeight uint64, out
 		return fmt.Errorf("db: replace outputs for block %d: begin: %w", blockHeight, err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := lockChain(ctx, tx, ChainState{}); err != nil {
+		return err
+	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM outputs WHERE block_height = $1`, blockHeight); err != nil {
 		return fmt.Errorf("db: replace outputs for block %d: delete: %w", blockHeight, err)
@@ -730,7 +473,10 @@ func scanKernelRow(row pgx.Row, k *Kernel) error {
 // GetKernelsForBlock returns every kernel row for blockHeight, ordered by kernel_index
 // ascending (the order they appeared in the block's body).
 func (d *DB) GetKernelsForBlock(ctx context.Context, blockHeight uint64) ([]Kernel, error) {
-	rows, err := d.Pool.Query(ctx, `
+	return readKernels(ctx, d.reader(ctx), blockHeight)
+}
+func readKernels(ctx context.Context, q reader, blockHeight uint64) ([]Kernel, error) {
+	rows, err := q.Query(ctx, `
 		SELECT `+kernelColumns+`
 		FROM kernels
 		WHERE block_height = $1
@@ -768,7 +514,10 @@ func scanOutputRow(row pgx.Row, o *Output) error {
 // GetOutputsForBlock returns every output row for blockHeight, ordered by output_index
 // ascending (the order they appeared in the block's body).
 func (d *DB) GetOutputsForBlock(ctx context.Context, blockHeight uint64) ([]Output, error) {
-	rows, err := d.Pool.Query(ctx, `
+	return readOutputs(ctx, d.reader(ctx), blockHeight)
+}
+func readOutputs(ctx context.Context, q reader, blockHeight uint64) ([]Output, error) {
+	rows, err := q.Query(ctx, `
 		SELECT `+outputColumns+`
 		FROM outputs
 		WHERE block_height = $1
@@ -790,73 +539,35 @@ func (d *DB) GetOutputsForBlock(ctx context.Context, blockHeight uint64) ([]Outp
 	return out, rows.Err()
 }
 
-// FindKernelByExcessSigSignature looks up a kernel by its excess signature's scalar
-// component alone (excess_sig_signature), ignoring the nonce. This is the search key
-// internal/txsearch uses for a bare 32-byte ("64 hex char") query, since a caller
-// providing only the signature scalar (not the full nonce+signature pair) can still be
-// matched against what's already indexed. Returns pgx.ErrNoRows if nothing matches; if
-// more than one kernel happens to share a signature scalar (see the migration's note on
-// why this column isn't UNIQUE) the first by (block_height, kernel_index) is returned.
+// Resolve at most two rows so duplicate identifiers are reported as
+// pgx.ErrTooManyRows. Missing results use pgx.ErrNoRows.
 func (d *DB) FindKernelByExcessSigSignature(ctx context.Context, sig []byte) (Kernel, error) {
-	var k Kernel
-	err := scanKernelRow(d.Pool.QueryRow(ctx, `
-		SELECT `+kernelColumns+`
-		FROM kernels
-		WHERE excess_sig_signature = $1
-		ORDER BY block_height ASC, kernel_index ASC
-		LIMIT 1
-	`, sig), &k)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			return Kernel{}, pgx.ErrNoRows
-		}
-		return Kernel{}, fmt.Errorf("db: find kernel by excess sig signature: %w", err)
-	}
-	return k, nil
+	return d.findKernel(ctx, "excess_sig_signature = $1", sig)
 }
-
-// FindKernelByExcessSig looks up a kernel by its full excess signature (both the
-// public nonce and the signature scalar), for a 64-byte ("128 hex char") query that
-// unambiguously identifies one Signature message. Returns pgx.ErrNoRows if nothing
-// matches.
 func (d *DB) FindKernelByExcessSig(ctx context.Context, nonce, sig []byte) (Kernel, error) {
-	var k Kernel
-	err := scanKernelRow(d.Pool.QueryRow(ctx, `
-		SELECT `+kernelColumns+`
-		FROM kernels
-		WHERE excess_sig_nonce = $1 AND excess_sig_signature = $2
-		ORDER BY block_height ASC, kernel_index ASC
-		LIMIT 1
-	`, nonce, sig), &k)
-	if err != nil {
-		if err == pgx.ErrNoRows {
-			return Kernel{}, pgx.ErrNoRows
-		}
-		return Kernel{}, fmt.Errorf("db: find kernel by excess sig: %w", err)
-	}
-	return k, nil
+	return d.findKernel(ctx, "excess_sig_nonce = $1 AND excess_sig_signature = $2", nonce, sig)
 }
-
-// FindOutputByCommitment looks up an output by its commitment. Returns pgx.ErrNoRows
-// if nothing matches; if more than one output happens to share a commitment (see the
-// migration's note on why this column isn't UNIQUE) the first by
-// (block_height, output_index) is returned.
-func (d *DB) FindOutputByCommitment(ctx context.Context, commitment []byte) (Output, error) {
-	var o Output
-	err := scanOutputRow(d.Pool.QueryRow(ctx, `
-		SELECT `+outputColumns+`
-		FROM outputs
-		WHERE commitment = $1
-		ORDER BY block_height ASC, output_index ASC
-		LIMIT 1
-	`, commitment), &o)
+func (d *DB) findKernel(ctx context.Context, predicate string, args ...any) (Kernel, error) {
+	rows, err := d.reader(ctx).Query(ctx, "SELECT "+kernelColumns+" FROM kernels WHERE "+predicate+" LIMIT 2", args...)
 	if err != nil {
-		if err == pgx.ErrNoRows {
-			return Output{}, pgx.ErrNoRows
-		}
-		return Output{}, fmt.Errorf("db: find output by commitment: %w", err)
+		return Kernel{}, err
 	}
-	return o, nil
+	return pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (Kernel, error) {
+		var k Kernel
+		err := scanKernelRow(row, &k)
+		return k, err
+	})
+}
+func (d *DB) FindOutputByCommitment(ctx context.Context, commitment []byte) (Output, error) {
+	rows, err := d.reader(ctx).Query(ctx, "SELECT "+outputColumns+" FROM outputs WHERE commitment=$1 LIMIT 2", commitment)
+	if err != nil {
+		return Output{}, err
+	}
+	return pgx.CollectExactlyOneRow(rows, func(row pgx.CollectableRow) (Output, error) {
+		var o Output
+		err := scanOutputRow(row, &o)
+		return o, err
+	})
 }
 
 // AlgoBucketRow is one row of the height-bucketed pow-algo aggregation report: a
@@ -883,7 +594,7 @@ func (d *DB) AlgoBucketCounts(ctx context.Context, bucketSize uint64, fromHeight
 		return nil, fmt.Errorf("db: algo bucket counts: bucket size must be > 0")
 	}
 
-	rows, err := d.Pool.Query(ctx, `
+	rows, err := d.reader(ctx).Query(ctx, `
 		SELECT
 			(height / $1) * $1 AS bucket_start,
 			COUNT(*) FILTER (WHERE pow_algo = 'RXM')   AS rxm,
@@ -950,6 +661,19 @@ type PoolShareBucketRow struct {
 	Count       int64  `json:"count"`
 }
 
+// poolExpression is shared by the overview, counts, rewards and drill-down.
+// Escape literal reserved labels (including the escape prefix) injectively.
+func poolExpression(args *[]any, mappings []PoolTagMapping) string {
+	var sql strings.Builder
+	sql.WriteString("CASE WHEN pool_tag IS NULL THEN NULL ")
+	for _, m := range mappings {
+		*args = append(*args, m.MatchPrefix, m.CanonicalName)
+		fmt.Fprintf(&sql, "WHEN starts_with(pool_tag,$%d) THEN $%d::text ", len(*args)-1, len(*args))
+	}
+	sql.WriteString("WHEN pool_tag IN ('other','unknown') OR starts_with(pool_tag,'tag:') THEN 'tag:'||pool_tag ELSE pool_tag END")
+	return sql.String()
+}
+
 // PoolShareBucketCounts groups blocks in [fromHeight, toHeight] (inclusive) into the
 // same height buckets as AlgoBucketCounts, and within each bucket counts how many
 // blocks were mined by each pool_tag - after first folding pool_tag through mappings
@@ -985,22 +709,12 @@ func (d *DB) PoolShareBucketCounts(ctx context.Context, bucketSize uint64, fromH
 	// canonical name) pair as two more params, referenced by position in the CASE
 	// expression built below.
 	args := []interface{}{bucketSize, fromHeight, toHeight, topN}
-	var caseClauses strings.Builder
-	for _, m := range mappings {
-		args = append(args, m.MatchPrefix+"%", m.CanonicalName)
-		patternParam := len(args) - 1
-		nameParam := len(args)
-		fmt.Fprintf(&caseClauses, "\n				WHEN pool_tag LIKE $%d THEN $%d", patternParam, nameParam)
-	}
-
+	mapped := poolExpression(&args, mappings)
 	query := fmt.Sprintf(`
 		WITH mapped AS (
 			SELECT
 				height,
-				CASE
-					WHEN pool_tag IS NULL THEN NULL%s
-					ELSE pool_tag
-				END AS mapped_tag
+				%s AS mapped_tag
 			FROM blocks
 			WHERE height BETWEEN $2 AND $3
 		),
@@ -1009,7 +723,7 @@ func (d *DB) PoolShareBucketCounts(ctx context.Context, bucketSize uint64, fromH
 			FROM mapped
 			WHERE mapped_tag IS NOT NULL
 			GROUP BY mapped_tag
-			ORDER BY COUNT(*) DESC
+			ORDER BY COUNT(*) DESC,mapped_tag ASC
 			LIMIT $4
 		),
 		classified AS (
@@ -1026,9 +740,9 @@ func (d *DB) PoolShareBucketCounts(ctx context.Context, bucketSize uint64, fromH
 		FROM classified
 		GROUP BY bucket_start, pool_key
 		ORDER BY bucket_start ASC, pool_key ASC
-	`, caseClauses.String())
+	`, mapped)
 
-	rows, err := d.Pool.Query(ctx, query, args...)
+	rows, err := d.reader(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("db: pool share bucket counts: %w", err)
 	}
@@ -1046,17 +760,8 @@ func (d *DB) PoolShareBucketCounts(ctx context.Context, bucketSize uint64, fromH
 	return out, rows.Err()
 }
 
-// AlgoBucketCountsForPool is AlgoBucketCounts scoped to a single canonical pool name
-// from a PoolTagMapping list (see that type's doc comment) - the per-pool algo-
-// breakdown view's query. canonicalName is looked up against mappings: every
-// MatchPrefix entry whose CanonicalName equals canonicalName contributes a
-// `pool_tag LIKE prefix || '%'` clause (OR'd together), so a merged series like
-// "Jagtech" that spans multiple raw pool_tag prefixes is still scoped correctly. If no
-// mapping entry has that CanonicalName, canonicalName is instead treated as a literal,
-// unmapped pool_tag value (exact match) - so this same endpoint also works for a pool
-// operator who hasn't (yet, or ever needs to) fragment their tags across mapping
-// entries, keeping the mechanism general rather than tied to any specific mapping.
-// bucketSize must be > 0; canonicalName must be non-empty.
+// AlgoBucketCountsForPool includes a true zero for a covered bucket where
+// the selected known family mined nothing. Unknown selections return no rows.
 func (d *DB) AlgoBucketCountsForPool(ctx context.Context, bucketSize uint64, fromHeight, toHeight uint64, mappings []PoolTagMapping, canonicalName string) ([]AlgoBucketRow, error) {
 	if bucketSize == 0 {
 		return nil, fmt.Errorf("db: algo bucket counts for pool: bucket size must be > 0")
@@ -1065,37 +770,20 @@ func (d *DB) AlgoBucketCountsForPool(ctx context.Context, bucketSize uint64, fro
 		return nil, fmt.Errorf("db: algo bucket counts for pool: canonicalName must be non-empty")
 	}
 
-	args := []interface{}{bucketSize, fromHeight, toHeight}
-	var poolClauses []string
-	for _, m := range mappings {
-		if m.CanonicalName != canonicalName {
-			continue
-		}
-		args = append(args, m.MatchPrefix+"%")
-		poolClauses = append(poolClauses, fmt.Sprintf("pool_tag LIKE $%d", len(args)))
-	}
-	var poolFilter string
-	if len(poolClauses) > 0 {
-		poolFilter = "(" + strings.Join(poolClauses, " OR ") + ")"
-	} else {
-		args = append(args, canonicalName)
-		poolFilter = fmt.Sprintf("pool_tag = $%d", len(args))
-	}
-
-	query := fmt.Sprintf(`
-		SELECT
-			(height / $1) * $1 AS bucket_start,
-			COUNT(*) FILTER (WHERE pow_algo = 'RXM')   AS rxm,
-			COUNT(*) FILTER (WHERE pow_algo = 'RXT')   AS rxt,
-			COUNT(*) FILTER (WHERE pow_algo = 'C29')   AS c29,
-			COUNT(*) FILTER (WHERE pow_algo = 'SHA3X') AS sha3x
-		FROM blocks
-		WHERE height BETWEEN $2 AND $3 AND %s
-		GROUP BY bucket_start
-		ORDER BY bucket_start ASC
-	`, poolFilter)
-
-	rows, err := d.Pool.Query(ctx, query, args...)
+	args := []any{bucketSize, fromHeight, toHeight, canonicalName}
+	mapped := poolExpression(&args, mappings)
+	query := fmt.Sprintf(`WITH scoped AS (
+ SELECT (height/$1)*$1 AS bucket_start,pow_algo,COALESCE(%s,'unknown')=$4 AS selected
+ FROM blocks WHERE height BETWEEN $2 AND $3
+ )
+ SELECT bucket_start,
+ COUNT(*) FILTER(WHERE selected AND pow_algo='RXM'),
+ COUNT(*) FILTER(WHERE selected AND pow_algo='RXT'),
+ COUNT(*) FILTER(WHERE selected AND pow_algo='C29'),
+ COUNT(*) FILTER(WHERE selected AND pow_algo='SHA3X')
+ FROM scoped WHERE EXISTS(SELECT 1 FROM scoped WHERE selected)
+ GROUP BY bucket_start ORDER BY bucket_start`, mapped)
+	rows, err := d.reader(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("db: algo bucket counts for pool: %w", err)
 	}
@@ -1120,12 +808,16 @@ func (d *DB) AlgoBucketCountsForPool(ctx context.Context, bucketSize uint64, fro
 // internal/poolattr.PowAlgo values. Structurally identical to AlgoBucketRow, just
 // summing a value column instead of counting rows - see RewardBucketCountsByAlgo.
 type RewardBucketRow struct {
-	BucketStart uint64 `json:"bucket_start"`
-	BucketEnd   uint64 `json:"bucket_end"`
-	RXM         uint64 `json:"rxm"`
-	RXT         uint64 `json:"rxt"`
-	C29         uint64 `json:"c29"`
-	SHA3X       uint64 `json:"sha3x"`
+	BucketStart  uint64 `json:"bucket_start"`
+	BucketEnd    uint64 `json:"bucket_end"`
+	RXM          uint64 `json:"rxm"`
+	RXT          uint64 `json:"rxt"`
+	C29          uint64 `json:"c29"`
+	SHA3X        uint64 `json:"sha3x"`
+	RXMUnknown   int64  `json:"rxm_unknown,omitempty"`
+	RXTUnknown   int64  `json:"rxt_unknown,omitempty"`
+	C29Unknown   int64  `json:"c29_unknown,omitempty"`
+	SHA3XUnknown int64  `json:"sha3x_unknown,omitempty"`
 }
 
 // RewardBucketCountsByAlgo groups blocks in [fromHeight, toHeight] (inclusive) into the
@@ -1142,13 +834,17 @@ func (d *DB) RewardBucketCountsByAlgo(ctx context.Context, bucketSize uint64, fr
 		return nil, fmt.Errorf("db: reward bucket counts by algo: bucket size must be > 0")
 	}
 
-	rows, err := d.Pool.Query(ctx, `
+	rows, err := d.reader(ctx).Query(ctx, `
 		SELECT
 			(height / $1) * $1 AS bucket_start,
 			COALESCE(SUM(reward_micro_minotari) FILTER (WHERE pow_algo = 'RXM'), 0)   AS rxm,
 			COALESCE(SUM(reward_micro_minotari) FILTER (WHERE pow_algo = 'RXT'), 0)   AS rxt,
 			COALESCE(SUM(reward_micro_minotari) FILTER (WHERE pow_algo = 'C29'), 0)   AS c29,
-			COALESCE(SUM(reward_micro_minotari) FILTER (WHERE pow_algo = 'SHA3X'), 0) AS sha3x
+			COALESCE(SUM(reward_micro_minotari) FILTER (WHERE pow_algo = 'SHA3X'), 0) AS sha3x,
+COUNT(*) FILTER (WHERE reward_micro_minotari=0 AND pow_algo='RXM'),
+COUNT(*) FILTER (WHERE reward_micro_minotari=0 AND pow_algo='RXT'),
+COUNT(*) FILTER (WHERE reward_micro_minotari=0 AND pow_algo='C29'),
+COUNT(*) FILTER (WHERE reward_micro_minotari=0 AND pow_algo='SHA3X')
 		FROM blocks
 		WHERE height BETWEEN $2 AND $3
 		GROUP BY bucket_start
@@ -1162,7 +858,7 @@ func (d *DB) RewardBucketCountsByAlgo(ctx context.Context, bucketSize uint64, fr
 	var out []RewardBucketRow
 	for rows.Next() {
 		var r RewardBucketRow
-		if err := rows.Scan(&r.BucketStart, &r.RXM, &r.RXT, &r.C29, &r.SHA3X); err != nil {
+		if err := rows.Scan(&r.BucketStart, &r.RXM, &r.RXT, &r.C29, &r.SHA3X, &r.RXMUnknown, &r.RXTUnknown, &r.C29Unknown, &r.SHA3XUnknown); err != nil {
 			return nil, fmt.Errorf("db: reward bucket counts by algo: scan: %w", err)
 		}
 		r.BucketEnd = r.BucketStart + bucketSize - 1
@@ -1181,6 +877,7 @@ type RewardPoolBucketRow struct {
 	BucketEnd   uint64 `json:"bucket_end"`
 	PoolTag     string `json:"pool_tag"`
 	Reward      uint64 `json:"reward"`
+	Unknown     int64  `json:"unknown,omitempty"`
 }
 
 // RewardBucketCountsByPool is PoolShareBucketCounts's exact mapping/topN/bucketing
@@ -1203,23 +900,13 @@ func (d *DB) RewardBucketCountsByPool(ctx context.Context, bucketSize uint64, fr
 	// args/caseClauses construction mirrors PoolShareBucketCounts exactly - see that
 	// method's doc comment for why this is built dynamically per mapping entry.
 	args := []interface{}{bucketSize, fromHeight, toHeight, topN}
-	var caseClauses strings.Builder
-	for _, m := range mappings {
-		args = append(args, m.MatchPrefix+"%", m.CanonicalName)
-		patternParam := len(args) - 1
-		nameParam := len(args)
-		fmt.Fprintf(&caseClauses, "\n				WHEN pool_tag LIKE $%d THEN $%d", patternParam, nameParam)
-	}
-
+	mapped := poolExpression(&args, mappings)
 	query := fmt.Sprintf(`
 		WITH mapped AS (
 			SELECT
 				height,
 				reward_micro_minotari,
-				CASE
-					WHEN pool_tag IS NULL THEN NULL%s
-					ELSE pool_tag
-				END AS mapped_tag
+				%s AS mapped_tag
 			FROM blocks
 			WHERE height BETWEEN $2 AND $3
 		),
@@ -1228,7 +915,7 @@ func (d *DB) RewardBucketCountsByPool(ctx context.Context, bucketSize uint64, fr
 			FROM mapped
 			WHERE mapped_tag IS NOT NULL
 			GROUP BY mapped_tag
-			ORDER BY COUNT(*) DESC
+			ORDER BY COUNT(*) DESC,mapped_tag ASC
 			LIMIT $4
 		),
 		classified AS (
@@ -1242,13 +929,13 @@ func (d *DB) RewardBucketCountsByPool(ctx context.Context, bucketSize uint64, fr
 				END AS pool_key
 			FROM mapped
 		)
-		SELECT bucket_start, pool_key, SUM(reward_micro_minotari) AS total_reward
+		SELECT bucket_start, pool_key, SUM(reward_micro_minotari) AS total_reward, COUNT(*) FILTER (WHERE reward_micro_minotari=0)
 		FROM classified
 		GROUP BY bucket_start, pool_key
 		ORDER BY bucket_start ASC, pool_key ASC
-	`, caseClauses.String())
+	`, mapped)
 
-	rows, err := d.Pool.Query(ctx, query, args...)
+	rows, err := d.reader(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("db: reward bucket counts by pool: %w", err)
 	}
@@ -1257,7 +944,7 @@ func (d *DB) RewardBucketCountsByPool(ctx context.Context, bucketSize uint64, fr
 	var out []RewardPoolBucketRow
 	for rows.Next() {
 		var r RewardPoolBucketRow
-		if err := rows.Scan(&r.BucketStart, &r.PoolTag, &r.Reward); err != nil {
+		if err := rows.Scan(&r.BucketStart, &r.PoolTag, &r.Reward, &r.Unknown); err != nil {
 			return nil, fmt.Errorf("db: reward bucket counts by pool: scan: %w", err)
 		}
 		r.BucketEnd = r.BucketStart + bucketSize - 1
@@ -1266,43 +953,20 @@ func (d *DB) RewardBucketCountsByPool(ctx context.Context, bucketSize uint64, fr
 	return out, rows.Err()
 }
 
-// UnmappedPoolTags returns every distinct non-NULL pool_tag value currently stored in
-// `blocks` that does not match any entry in mappings' MatchPrefix (i.e. does not
-// satisfy `pool_tag LIKE MatchPrefix || '%'` for any mapping entry - see
-// PoolTagMapping's doc comment). These are pool operators whose blocks haven't (yet,
-// or may never need to) be folded into a canonical mapping entry, and are exactly as
-// valid a literal ?pool= value to AlgoBucketCountsForPool as any CanonicalName (see
-// that method's doc comment on its literal-exact-match fallback for a canonicalName
-// absent from mappings). Results are ordered alphabetically; NULL pool_tag (unattributed
-// blocks) is never included, since it isn't a real pool tag. mappings may be nil/empty,
-// in which case every distinct non-NULL pool_tag is returned.
-//
-// As with AlgoBucketCounts/PoolShareBucketCounts/AlgoBucketCountsForPool above, the
-// prefix exclusion is expressed as one dynamically-built `NOT LIKE` clause per mapping
-// entry (ANDed together) rather than pulling every distinct pool_tag into Go to filter
-// there, for consistency with how those methods already build their WHERE/CASE clauses
-// from a []PoolTagMapping.
+// UnmappedPoolTags suggests at most 100 recent literal tags. The drill-down
+// also accepts an explicit label outside this bounded suggestion list.
 func (d *DB) UnmappedPoolTags(ctx context.Context, mappings []PoolTagMapping) ([]string, error) {
-	var args []interface{}
-	var clauses []string
+	var args []any
+	expr := poolExpression(&args, mappings)
+	var names []string
 	for _, m := range mappings {
-		args = append(args, m.MatchPrefix+"%")
-		clauses = append(clauses, fmt.Sprintf("pool_tag NOT LIKE $%d", len(args)))
+		names = append(names, m.CanonicalName)
 	}
-
-	where := "pool_tag IS NOT NULL"
-	if len(clauses) > 0 {
-		where += " AND " + strings.Join(clauses, " AND ")
-	}
-
-	query := fmt.Sprintf(`
-		SELECT DISTINCT pool_tag
-		FROM blocks
-		WHERE %s
-		ORDER BY pool_tag ASC
-	`, where)
-
-	rows, err := d.Pool.Query(ctx, query, args...)
+	args = append(args, names)
+	query := fmt.Sprintf(`WITH recent AS (SELECT pool_tag FROM blocks ORDER BY height DESC LIMIT 10000),
+ mapped AS (SELECT %s AS label FROM recent)
+ SELECT DISTINCT label FROM mapped WHERE label IS NOT NULL AND NOT(label=ANY(coalesce($%d::text[],'{}'))) ORDER BY label LIMIT 100`, expr, len(args))
+	rows, err := d.reader(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("db: unmapped pool tags: %w", err)
 	}
@@ -1354,7 +1018,7 @@ const blockTimeDeltasCTE = `
 			b.height,
 			b.timestamp - p.timestamp AS delta_seconds
 		FROM blocks b
-		LEFT JOIN blocks p ON p.height = b.height - 1
+		LEFT JOIN blocks p ON p.height = b.height - 1 AND p.hash=b.prev_hash
 		WHERE b.height BETWEEN $1 AND $2
 	)
 `
@@ -1377,7 +1041,7 @@ func (d *DB) BlockTimeDeltaBuckets(ctx context.Context, bucketSize uint64, fromH
 		return nil, fmt.Errorf("db: block time delta buckets: bucket size must be > 0")
 	}
 
-	rows, err := d.Pool.Query(ctx, blockTimeDeltasCTE+`
+	rows, err := d.reader(ctx).Query(ctx, blockTimeDeltasCTE+`
 		SELECT
 			(height / $3) * $3 AS bucket_start,
 			AVG(delta_seconds) AS mean_seconds,
@@ -1425,7 +1089,7 @@ type BlockTimeSummaryRow struct {
 // every statistic rather than causing a NULL-propagation crash.
 func (d *DB) BlockTimeSummary(ctx context.Context, fromHeight, toHeight uint64) (BlockTimeSummaryRow, error) {
 	var r BlockTimeSummaryRow
-	err := d.Pool.QueryRow(ctx, blockTimeDeltasCTE+`
+	err := d.reader(ctx).QueryRow(ctx, blockTimeDeltasCTE+`
 		SELECT
 			AVG(delta_seconds),
 			PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY delta_seconds),
@@ -1476,7 +1140,7 @@ type DifficultyBucketRow struct {
 // DifficultyBucketAvg groups blocks in [fromHeight, toHeight] (inclusive) into the same
 // height buckets as AlgoBucketCounts and, per bucket, averages `difficulty` separately
 // for each of the four known pow_algo values via FILTER-clause conditional AVG (mirrors
-// AlgoBucketCounts' FILTER pattern exactly, substituting AVG(difficulty) for COUNT(*)),
+// AlgoBucketCounts' FILTER pattern exactly, substituting AVG(NULLIF(difficulty,0)) for COUNT(*)),
 // aggregated entirely in Postgres (never pulling raw rows into Go). A bucket/algo
 // combination with zero blocks yields SQL NULL from AVG(), scanned into that field's
 // *float64 as a nil pointer - see DifficultyBucketRow's doc comment for why that must
@@ -1486,13 +1150,13 @@ func (d *DB) DifficultyBucketAvg(ctx context.Context, bucketSize uint64, fromHei
 		return nil, fmt.Errorf("db: difficulty bucket avg: bucket size must be > 0")
 	}
 
-	rows, err := d.Pool.Query(ctx, `
+	rows, err := d.reader(ctx).Query(ctx, `
 		SELECT
 			(height / $1) * $1 AS bucket_start,
-			AVG(difficulty) FILTER (WHERE pow_algo = 'RXM')   AS rxm,
-			AVG(difficulty) FILTER (WHERE pow_algo = 'RXT')   AS rxt,
-			AVG(difficulty) FILTER (WHERE pow_algo = 'C29')   AS c29,
-			AVG(difficulty) FILTER (WHERE pow_algo = 'SHA3X') AS sha3x
+			AVG(NULLIF(difficulty,0)) FILTER (WHERE pow_algo = 'RXM')   AS rxm,
+			AVG(NULLIF(difficulty,0)) FILTER (WHERE pow_algo = 'RXT')   AS rxt,
+			AVG(NULLIF(difficulty,0)) FILTER (WHERE pow_algo = 'C29')   AS c29,
+			AVG(NULLIF(difficulty,0)) FILTER (WHERE pow_algo = 'SHA3X') AS sha3x
 		FROM blocks
 		WHERE height BETWEEN $2 AND $3
 		GROUP BY bucket_start
@@ -1552,13 +1216,24 @@ func (d *DB) InsertMempoolSnapshot(ctx context.Context, s MempoolSnapshot) error
 // ends). Either bound may be nil to leave that side unbounded - from == nil && to ==
 // nil returns every stored snapshot.
 func (d *DB) ListMempoolSnapshots(ctx context.Context, from, to *time.Time) ([]MempoolSnapshot, error) {
-	rows, err := d.Pool.Query(ctx, `
+	return d.listMempoolSnapshots(ctx, from, to, nil)
+}
+
+func (d *DB) ListMempoolSnapshotsLimited(ctx context.Context, from, to *time.Time, limit int) ([]MempoolSnapshot, error) {
+	if limit < 1 {
+		return nil, fmt.Errorf("db: invalid snapshot limit")
+	}
+	return d.listMempoolSnapshots(ctx, from, to, &limit)
+}
+
+func (d *DB) listMempoolSnapshots(ctx context.Context, from, to *time.Time, limit *int) ([]MempoolSnapshot, error) {
+	rows, err := d.reader(ctx).Query(ctx, `
 		SELECT id, snapshot_time, unconfirmed_txs, reorg_txs, unconfirmed_weight
 		FROM mempool_snapshots
 		WHERE ($1::timestamptz IS NULL OR snapshot_time >= $1)
 		  AND ($2::timestamptz IS NULL OR snapshot_time <= $2)
-		ORDER BY snapshot_time ASC
-	`, from, to)
+		ORDER BY snapshot_time ASC,id ASC LIMIT $3
+	`, from, to, limit)
 	if err != nil {
 		return nil, fmt.Errorf("db: list mempool snapshots: %w", err)
 	}
@@ -1616,29 +1291,24 @@ type RecentBlocksStats struct {
 // smooths over the last N blocks across all algos and lags behind the live target.
 type CurrentDifficultyRow struct {
 	Algo       string
-	Difficulty int64
+	Difficulty uint64
 	Height     int64
 
 	// AdjustedDifficulty mirrors Block.AdjustedDifficulty for this same row - nil
 	// means "not yet captured" for that block, never a real 0 (see
 	// migrations/0010_adjusted_difficulty.up.sql).
-	AdjustedDifficulty *int64
+	AdjustedDifficulty *uint64
 }
 
-// CurrentDifficultyPerAlgo returns, for each pow-algo that has at least one indexed
-// block, the difficulty of that algo's single highest-height (most recently mined)
-// block - the live "current difficulty to find" per algo, as opposed to
-// RecentBlocksStats' lagging average over the last N blocks of all algos combined. One
-// query, one row per distinct pow_algo present in the blocks table (DISTINCT ON +
-// ORDER BY pow_algo, height DESC picks the max-height row per algo Postgres-side).
-// Algos with no indexed blocks simply don't appear in the result; callers that need a
-// fixed RXM/RXT/C29/SHA3X display order (e.g. matching analysis.AlgoOrder) should
-// reorder/pad the returned rows themselves.
+// CurrentDifficultyPerAlgo probes one descending index range per supported
+// algorithm. Missing algorithms do not require scanning unrelated history.
 func (d *DB) CurrentDifficultyPerAlgo(ctx context.Context) ([]CurrentDifficultyRow, error) {
-	rows, err := d.Pool.Query(ctx, `
-		SELECT DISTINCT ON (pow_algo) pow_algo, difficulty, height, adjusted_difficulty
-		FROM blocks
-		ORDER BY pow_algo, height DESC
+	rows, err := d.reader(ctx).Query(ctx, `
+		SELECT b.pow_algo,b.difficulty,b.height,b.adjusted_difficulty
+ FROM (VALUES ('C29'),('RXM'),('RXT'),('SHA3X')) a(name)
+ CROSS JOIN LATERAL (SELECT pow_algo,difficulty,height,adjusted_difficulty
+   FROM blocks WHERE pow_algo=a.name ORDER BY height DESC LIMIT 1) b
+ ORDER BY b.pow_algo
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("db: current difficulty per algo: %w", err)
@@ -1668,43 +1338,54 @@ type DifficultySnapshot struct {
 	ID         int64
 	Algo       string
 	Height     int64
-	Difficulty int64
+	Difficulty uint64
 	RecordedAt time.Time
 
 	// AdjustedDifficulty mirrors Block.AdjustedDifficulty/CurrentDifficultyRow's own
 	// field (see those types' doc comments): nil means "not yet captured" for the
 	// block this snapshot came from, never a real 0 (see
 	// migrations/0010_adjusted_difficulty.up.sql).
-	AdjustedDifficulty *int64
+	AdjustedDifficulty *uint64
 }
 
-// UpsertDifficultySnapshot inserts a new difficulty_snapshots row for s.Algo/s.Height,
-// or does nothing if a row for that exact (algo, height) pair already exists (ON
-// CONFLICT (algo, height) DO NOTHING - see the UNIQUE constraint in
-// migrations/0007_difficulty_snapshots.up.sql). Returns inserted=true only when a new
-// row was actually added, so callers (the poller's Tick, and its tests) can
-// distinguish "this is a new block for this algo" from "no change since last tick"
-// without a separate existence-check query.
+// UpsertDifficultySnapshot replaces a corrected observation, skipping repeats.
 func (d *DB) UpsertDifficultySnapshot(ctx context.Context, s DifficultySnapshot) (inserted bool, err error) {
-	tag, err := d.Pool.Exec(ctx, `
-		INSERT INTO difficulty_snapshots (algo, height, difficulty, adjusted_difficulty, recorded_at)
+	err = pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		st, err := snapshotCheckpoint(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if st.Initialized {
+			var current bool
+			err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM blocks WHERE height=$1 AND pow_algo=$2 AND difficulty=$3 AND adjusted_difficulty IS NOT DISTINCT FROM $4)`, s.Height, s.Algo, s.Difficulty, s.AdjustedDifficulty).Scan(&current)
+			if err != nil {
+				return err
+			}
+			if !current {
+				return ErrStaleChain
+			}
+		}
+		tag, err := tx.Exec(ctx, `
+ INSERT INTO difficulty_snapshots (algo, height, difficulty, adjusted_difficulty, recorded_at)
 		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (algo, height) DO NOTHING
-	`, s.Algo, s.Height, s.Difficulty, s.AdjustedDifficulty, s.RecordedAt)
-	if err != nil {
-		return false, fmt.Errorf("db: upsert difficulty snapshot: %w", err)
-	}
-	return tag.RowsAffected() > 0, nil
+		ON CONFLICT (algo, height) DO UPDATE SET difficulty=EXCLUDED.difficulty,
+ adjusted_difficulty=EXCLUDED.adjusted_difficulty, recorded_at=EXCLUDED.recorded_at
+ WHERE EXCLUDED.recorded_at>=difficulty_snapshots.recorded_at AND
+ (difficulty_snapshots.difficulty,difficulty_snapshots.adjusted_difficulty) IS DISTINCT FROM
+ (EXCLUDED.difficulty,EXCLUDED.adjusted_difficulty)
+ `, s.Algo, s.Height, s.Difficulty, s.AdjustedDifficulty, s.RecordedAt)
+		if err != nil {
+			return fmt.Errorf("db: upsert difficulty snapshot: %w", err)
+		}
+		inserted = tag.RowsAffected() > 0
+		return nil
+	})
+	return inserted, err
 }
 
-// LatestDifficultySnapshots returns, for each algo present in difficulty_snapshots, the
-// row with the highest height (DISTINCT ON (algo) + ORDER BY algo, height DESC) - the
-// front page's "current difficulty per algo" stat cards read this rather than querying
-// `blocks` directly on every render, so that history survives in the table for later
-// use (see migrations/0007_difficulty_snapshots.up.sql) even though the *current*
-// value could technically be recomputed live from `blocks` each time.
+// LatestDifficultySnapshots returns the highest recorded height per algorithm.
 func (d *DB) LatestDifficultySnapshots(ctx context.Context) ([]DifficultySnapshot, error) {
-	rows, err := d.Pool.Query(ctx, `
+	rows, err := d.reader(ctx).Query(ctx, `
 		SELECT DISTINCT ON (algo) id, algo, height, difficulty, adjusted_difficulty, recorded_at
 		FROM difficulty_snapshots
 		ORDER BY algo, height DESC
@@ -1737,32 +1418,60 @@ func (d *DB) LatestDifficultySnapshots(ctx context.Context) ([]DifficultySnapsho
 // hasn't mined yet (read straight off the live daemon). See
 // migrations/0009_template_difficulty_snapshots.up.sql for the full rationale.
 type TemplateDifficultySnapshot struct {
+	ParentHash       string
 	ID               int64
 	Algo             string
 	Height           int64
-	TargetDifficulty int64
-	Reward           int64
+	TargetDifficulty uint64
+	Reward           uint64
 	RecordedAt       time.Time
 }
 
-// UpsertTemplateDifficultySnapshot inserts a new template_difficulty_snapshots row for
-// s.Algo/s.Height, or does nothing if a row for that exact (algo, height) pair already
-// exists (ON CONFLICT (algo, height) DO NOTHING - see the UNIQUE constraint in
-// migrations/0009_template_difficulty_snapshots.up.sql). Returns inserted=true only
-// when a new row was actually added, so callers (the poller's Tick, and its tests) can
-// distinguish "this is a new template height for this algo" from "no change since last
-// tick" without a separate existence-check query, mirroring
-// UpsertDifficultySnapshot's exact behavior.
+// UpsertTemplateDifficultySnapshot refreshes the observation time on every
+// successful poll. Return true only for a newly inserted height.
 func (d *DB) UpsertTemplateDifficultySnapshot(ctx context.Context, s TemplateDifficultySnapshot) (inserted bool, err error) {
-	tag, err := d.Pool.Exec(ctx, `
-		INSERT INTO template_difficulty_snapshots (algo, height, target_difficulty, reward, recorded_at)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (algo, height) DO NOTHING
-	`, s.Algo, s.Height, s.TargetDifficulty, s.Reward, s.RecordedAt)
-	if err != nil {
-		return false, fmt.Errorf("db: upsert template difficulty snapshot: %w", err)
+	err = pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
+		st, err := snapshotCheckpoint(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if st.Initialized && (s.Height != int64(st.Height)+1 || s.ParentHash != st.Hash) {
+			return ErrStaleChain
+		}
+		err = tx.QueryRow(ctx, `INSERT INTO template_difficulty_snapshots AS old
+ (algo,height,target_difficulty,reward,recorded_at,parent_hash)
+ VALUES ($1,$2,$3,$4,$5,$6)
+ ON CONFLICT(algo,height) DO UPDATE SET target_difficulty=excluded.target_difficulty,
+ reward=excluded.reward,recorded_at=excluded.recorded_at,parent_hash=excluded.parent_hash
+ WHERE excluded.recorded_at>=old.recorded_at RETURNING xmax=0`, s.Algo, s.Height, s.TargetDifficulty, s.Reward, s.RecordedAt, s.ParentHash).Scan(&inserted)
+		return err
+	})
+	if err == pgx.ErrNoRows {
+		return false, nil
 	}
-	return tag.RowsAffected() > 0, nil
+	if err != nil {
+		return false, fmt.Errorf("db: upsert template snapshot: %w", err)
+	}
+	return inserted, nil
+}
+
+// CurrentTemplates exposes only fresh observations for exactly the current parent.
+func (d *DB) CurrentTemplates(ctx context.Context, height uint64, parent string, since time.Time) ([]TemplateDifficultySnapshot, error) {
+	rows, err := d.reader(ctx).Query(ctx, `SELECT id,algo,height,target_difficulty,reward,recorded_at,parent_hash FROM template_difficulty_snapshots
+ WHERE height=$1 AND parent_hash=$2 AND recorded_at BETWEEN $3 AND now()+interval '5 seconds' ORDER BY algo`, height+1, parent, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TemplateDifficultySnapshot
+	for rows.Next() {
+		var t TemplateDifficultySnapshot
+		if err := rows.Scan(&t.ID, &t.Algo, &t.Height, &t.TargetDifficulty, &t.Reward, &t.RecordedAt, &t.ParentHash); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }
 
 // LatestTemplateDifficultySnapshots returns, for each algo present in
@@ -1771,8 +1480,8 @@ func (d *DB) UpsertTemplateDifficultySnapshot(ctx context.Context, s TemplateDif
 // reads this rather than hitting the base-node daemon directly on every render,
 // mirroring LatestDifficultySnapshots' exact query shape.
 func (d *DB) LatestTemplateDifficultySnapshots(ctx context.Context) ([]TemplateDifficultySnapshot, error) {
-	rows, err := d.Pool.Query(ctx, `
-		SELECT DISTINCT ON (algo) id, algo, height, target_difficulty, reward, recorded_at
+	rows, err := d.reader(ctx).Query(ctx, `
+		SELECT DISTINCT ON (algo) id, algo, height, target_difficulty, reward, recorded_at,parent_hash
 		FROM template_difficulty_snapshots
 		ORDER BY algo, height DESC
 	`)
@@ -1784,7 +1493,7 @@ func (d *DB) LatestTemplateDifficultySnapshots(ctx context.Context) ([]TemplateD
 	var out []TemplateDifficultySnapshot
 	for rows.Next() {
 		var s TemplateDifficultySnapshot
-		if err := rows.Scan(&s.ID, &s.Algo, &s.Height, &s.TargetDifficulty, &s.Reward, &s.RecordedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.Algo, &s.Height, &s.TargetDifficulty, &s.Reward, &s.RecordedAt, &s.ParentHash); err != nil {
 			return nil, fmt.Errorf("db: latest template difficulty snapshots: scan: %w", err)
 		}
 		out = append(out, s)
@@ -1812,23 +1521,13 @@ func (d *DB) RecentBlocksStats(ctx context.Context, limit int, mappings []PoolTa
 	// more params, referenced by position in the CASE expression built below - same
 	// pattern as PoolShareBucketCounts.
 	args := []interface{}{limit}
-	var caseClauses strings.Builder
-	for _, m := range mappings {
-		args = append(args, m.MatchPrefix+"%", m.CanonicalName)
-		patternParam := len(args) - 1
-		nameParam := len(args)
-		fmt.Fprintf(&caseClauses, "\n				WHEN pool_tag LIKE $%d THEN $%d", patternParam, nameParam)
-	}
-
+	mapped := poolExpression(&args, mappings)
 	query := fmt.Sprintf(`
 		WITH recent AS (
 			SELECT
 				pow_algo,
 				difficulty,
-				CASE
-					WHEN pool_tag IS NULL THEN 'unknown'%s
-					ELSE pool_tag
-				END AS mapped_pool
+				COALESCE(%s,'unknown') AS mapped_pool
 			FROM blocks
 			ORDER BY height DESC
 			LIMIT $1
@@ -1839,7 +1538,7 @@ func (d *DB) RecentBlocksStats(ctx context.Context, limit int, mappings []PoolTa
 			GROUP BY mapped_pool
 		),
 		algo_counts AS (
-			SELECT 'algo' AS kind, pow_algo AS key, COUNT(*) AS cnt, AVG(difficulty) AS avg_diff
+			SELECT 'algo' AS kind, pow_algo AS key, COUNT(*) AS cnt, AVG(NULLIF(difficulty,0)) AS avg_diff
 			FROM recent
 			GROUP BY pow_algo
 		),
@@ -1852,10 +1551,10 @@ func (d *DB) RecentBlocksStats(ctx context.Context, limit int, mappings []PoolTa
 		SELECT kind, key, cnt, avg_diff FROM algo_counts
 		UNION ALL
 		SELECT kind, key, cnt, avg_diff FROM sample_size
-		ORDER BY kind, cnt DESC
-	`, caseClauses.String())
+		ORDER BY kind, cnt DESC, key
+	`, mapped)
 
-	rows, err := d.Pool.Query(ctx, query, args...)
+	rows, err := d.reader(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return RecentBlocksStats{}, fmt.Errorf("db: recent blocks stats: %w", err)
 	}

@@ -281,7 +281,7 @@ func TestSearch_LiveUtxoFallback_32Byte(t *testing.T) {
 	fake := newFakeBaseNodeServer()
 	commitment := hexBytes(32, 0x88)
 	fake.utxoBlocks[hex.EncodeToString(commitment)] = &tari_generated.HistoricalBlock{
-		Block: &tari_generated.Block{Header: &tari_generated.BlockHeader{Height: 111}},
+		Block: &tari_generated.Block{Header: &tari_generated.BlockHeader{Height: 111, Hash: hexBytes(32, 0x44)}},
 	}
 	client, cleanup := startFakeServer(t, fake)
 	defer cleanup()
@@ -433,5 +433,24 @@ func TestSearch_DBErrorPropagates(t *testing.T) {
 	_, err := s.Search(context.Background(), hex.EncodeToString(hexBytes(32, 0x01)))
 	if err == nil {
 		t.Fatal("expected a genuine DB error to propagate, got nil")
+	}
+}
+
+type failingKernels struct{ NodeSearcher }
+
+func (failingKernels) SearchKernels(context.Context, []*tari_generated.Signature) ([]*tari_generated.HistoricalBlock, error) {
+	return nil, context.DeadlineExceeded
+}
+
+func TestLiveLookupErrorsAndAmbiguousResults(t *testing.T) {
+	_, err := New(newFakeDB(), failingKernels{}).Search(context.Background(), hex.EncodeToString(hexBytes(64, 1)))
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lost live error: %v", err)
+	}
+	if _, err := liveResult("q", KindOutput, []*tari_generated.HistoricalBlock{{}, {}}); !errors.Is(err, ErrAmbiguous) {
+		t.Fatal("selected an arbitrary block")
+	}
+	if _, err := liveResult("q", KindOutput, []*tari_generated.HistoricalBlock{{}}); err == nil {
+		t.Fatal("accepted a missing header")
 	}
 }

@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>go-tari-explorer API docs</title>
     <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">
     <style>
@@ -144,12 +145,13 @@
     </style>
 </head>
 <body>
+<nav class="topbar-link"><a href="/api/spec">OpenAPI YAML</a> · <a href="/api/spec?format=json">OpenAPI JSON</a></nav>
 <div class="topbar-link"><a href="/">&laquo; go-tari-explorer</a></div>
 <div id="swagger-ui"></div>
 <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
 <script>
     window.onload = function () {
-        window.ui = SwaggerUIBundle({
+        if (window.SwaggerUIBundle) window.ui = SwaggerUIBundle({
             url: "/api/spec?format=json",
             dom_id: "#swagger-ui",
             presets: [SwaggerUIBundle.presets.apis],

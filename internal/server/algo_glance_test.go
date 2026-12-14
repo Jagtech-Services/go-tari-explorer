@@ -71,11 +71,11 @@ func TestNewAlgoGlanceRows_AlgoPresentInNeitherInput_DefaultsGracefully(t *testi
 	if rxt.Count != 0 {
 		t.Errorf("RXT Count = %d, want 0", rxt.Count)
 	}
-	if rxt.AvgDifficultyDisplay != "0.00" {
-		t.Errorf("RXT AvgDifficultyDisplay = %q, want %q", rxt.AvgDifficultyDisplay, "0.00")
+	if rxt.AvgDifficultyDisplay != "—" {
+		t.Errorf("RXT AvgDifficultyDisplay = %q, want %q", rxt.AvgDifficultyDisplay, "—")
 	}
-	if rxt.CurrentDifficultyDisplay != "0" {
-		t.Errorf("RXT CurrentDifficultyDisplay = %q, want %q", rxt.CurrentDifficultyDisplay, "0")
+	if rxt.CurrentDifficultyDisplay != "—" {
+		t.Errorf("RXT CurrentDifficultyDisplay = %q, want %q", rxt.CurrentDifficultyDisplay, "—")
 	}
 	if rxt.LastMinedDifficultyDisplay != "—" {
 		t.Errorf("RXT LastMinedDifficultyDisplay = %q, want %q", rxt.LastMinedDifficultyDisplay, "—")
@@ -105,8 +105,8 @@ func TestNewAlgoGlanceRows_AlgoPresentOnlyInAlgos_CountAndAvgFromAlgosCurrentDif
 	if c29.AvgDifficultyDisplay != "55.50" {
 		t.Errorf("C29 AvgDifficultyDisplay = %q, want %q", c29.AvgDifficultyDisplay, "55.50")
 	}
-	if c29.CurrentDifficultyDisplay != "0" {
-		t.Errorf("C29 CurrentDifficultyDisplay = %q, want %q", c29.CurrentDifficultyDisplay, "0")
+	if c29.CurrentDifficultyDisplay != "—" {
+		t.Errorf("C29 CurrentDifficultyDisplay = %q, want %q", c29.CurrentDifficultyDisplay, "—")
 	}
 	if c29.LastMinedDifficultyDisplay != "—" {
 		t.Errorf("C29 LastMinedDifficultyDisplay = %q, want %q", c29.LastMinedDifficultyDisplay, "—")
@@ -133,8 +133,8 @@ func TestNewAlgoGlanceRows_AlgoPresentOnlyInSnapshots_CurrentDiffFromSnapshotsCo
 	if sha3x.Count != 0 {
 		t.Errorf("SHA3X Count = %d, want 0", sha3x.Count)
 	}
-	if sha3x.AvgDifficultyDisplay != "0.00" {
-		t.Errorf("SHA3X AvgDifficultyDisplay = %q, want %q", sha3x.AvgDifficultyDisplay, "0.00")
+	if sha3x.AvgDifficultyDisplay != "—" {
+		t.Errorf("SHA3X AvgDifficultyDisplay = %q, want %q", sha3x.AvgDifficultyDisplay, "—")
 	}
 	if sha3x.CurrentDifficultyDisplay != "4,242" {
 		t.Errorf("SHA3X CurrentDifficultyDisplay = %q, want %q", sha3x.CurrentDifficultyDisplay, "4,242")
@@ -179,7 +179,7 @@ func TestNewAlgoGlanceRows_InputOrderDoesNotAffectOutputOrder(t *testing.T) {
 // LastMinedDifficultyDisplay and LastMinedAdjustedDifficultyDisplay render the real
 // (humanized) values rather than the "—" missing-data placeholder.
 func TestNewAlgoGlanceRows_LastMinedPresentWithAdjustedValue_UsesRealValues(t *testing.T) {
-	adjusted := int64(54321)
+	adjusted := uint64(54321)
 	lastMined := []db.DifficultySnapshot{
 		{Algo: "RXM", Height: 1000, Difficulty: 12345, AdjustedDifficulty: &adjusted},
 	}
@@ -225,11 +225,11 @@ func TestNewAlgoGlanceRows_LastMinedPresentWithNilAdjusted_RawShownAdjustedPlace
 }
 
 // TestNewAlgoGlanceRows_LastMinedAdjustedZeroIsDistinctFromNil proves a real captured
-// 0 (AdjustedDifficulty pointing at int64(0), as opposed to a nil pointer) renders as
+// 0 (AdjustedDifficulty pointing at uint64(0), as opposed to a nil pointer) renders as
 // the humanized "0", not the "—" missing-data placeholder - the two states must stay
 // distinguishable all the way through display.
 func TestNewAlgoGlanceRows_LastMinedAdjustedZeroIsDistinctFromNil(t *testing.T) {
-	zero := int64(0)
+	zero := uint64(0)
 	lastMined := []db.DifficultySnapshot{
 		{Algo: "RXT", Height: 3000, Difficulty: 500, AdjustedDifficulty: &zero},
 	}

@@ -1,0 +1,139 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Jagtech-Services/go-tari-explorer/internal/db"
+	"github.com/Jagtech-Services/go-tari-explorer/internal/txsearch"
+	tari "github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
+)
+
+func getRoute(t *testing.T, handler http.Handler, path string, code int) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+	if rec.Code != code {
+		t.Fatalf("%s status %d, want %d: %.250s", path, rec.Code, code, rec.Body.String())
+	}
+	return rec
+}
+
+func TestReadinessAndExactAPI(t *testing.T) {
+	ctx := context.Background()
+	d := openTestDB(t)
+	s, err := New(d, nil, "", txsearch.New(d, nil), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := s.Handler()
+	getRoute(t, h, "/api/ready", 503)
+	getRoute(t, h, "/api/health", 200)
+	getRoute(t, h, "/api/missing", 404)
+	getRoute(t, h, "/health", 404)
+	getRoute(t, h, "/api/blocks/18446744073709551615", 400)
+	wide := uint64(math.MaxUint64)
+	row := db.IndexedBlock{Block: db.Block{Hash: "abc", PowAlgo: "RXM", Difficulty: wide, Nonce: wide, RewardMicroMinotari: wide, AdjustedDifficulty: &wide, OutputCount: 1}, Outputs: []db.Output{{Maturity: wide, Commitment: []byte(strings.Repeat("a", 32))}}}
+	if err := d.Publish(ctx, db.ChainState{}, []db.IndexedBlock{row}, nil, "abc", "01"); err != nil {
+		t.Fatal(err)
+	}
+	getRoute(t, h, "/api/ready", 200)
+	rec := getRoute(t, h, "/api/blocks/0", 200)
+	if rec.Header().Get("X-Index-Hash") != "abc" || rec.Header().Get("X-Index-Status") != "verified" {
+		t.Fatalf("bad metadata %v", rec.Header())
+	}
+	var body struct {
+		Block   map[string]any
+		Outputs []map[string]any
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"nonce_exact", "difficulty_exact", "adjusted_difficulty_exact", "reward_micro_minotari_exact"} {
+		if body.Block[name] != "18446744073709551615" {
+			t.Errorf("incorrect %s: %v", name, body.Block[name])
+		}
+	}
+	if body.Block["achieved_difficulty_exact"] != nil || body.Outputs[0]["maturity_exact"] != "18446744073709551615" {
+		t.Fatal("invalid null or maturity projection")
+	}
+	for _, path := range []string{"/api/analysis/rewards-by-algo?from=0&to=0", "/api/analysis/rewards-by-pool?to=0", "/api/blocks"} {
+		if !strings.Contains(getRoute(t, h, path, 200).Body.String(), `_exact":"18446744073709551615"`) {
+			t.Fatal("no exact result", path)
+		}
+	}
+	if !strings.Contains(getRoute(t, h, "/search?q="+strings.Repeat("61", 32), 200).Body.String(), `href="/blocks/0"`) {
+		t.Fatal("missing indexed result with node unavailable")
+	}
+	if _, err := d.Pool.Exec(ctx, "UPDATE chain_state SET verified_at=$1", time.Now().Add(-2*maxVerificationAge)); err != nil {
+		t.Fatal(err)
+	}
+	getRoute(t, h, "/api/ready", 503)
+	if getRoute(t, h, "/api/blocks", 200).Header().Get("X-Index-Status") != "stale" {
+		t.Fatal("missing staleness indicator")
+	}
+	st, err := d.ChainState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Quarantine(ctx, st, "diagnostic details"); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/api/ready", "/api/blocks", "/blocks/0", "/analysis/difficulty.png", "/"} {
+		if strings.Contains(getRoute(t, h, path, 503).Body.String(), "diagnostic details") {
+			t.Fatal("leaked internal diagnostics")
+		}
+	}
+	getRoute(t, h, "/api/health", 200)
+	if !strings.Contains(getRoute(t, h, "/metrics", 200).Body.String(), "explorer_quarantined 1") {
+		t.Fatal("missing quarantine metric")
+	}
+}
+
+type paymentLookup struct {
+	txsearch.NodeSearcher
+	err error
+	ref *tari.PaymentReferenceResponse
+}
+
+func (p paymentLookup) SearchUtxos(context.Context, [][]byte) ([]*tari.HistoricalBlock, error) {
+	return nil, p.err
+}
+func (p paymentLookup) SearchPaymentReferences(context.Context, []string) ([]*tari.PaymentReferenceResponse, error) {
+	if p.ref == nil {
+		return nil, nil
+	}
+	return []*tari.PaymentReferenceResponse{p.ref}, nil
+}
+
+func TestSearchOutageAndPartialReferences(t *testing.T) {
+	d := openTestDB(t)
+	if err := d.UpsertBlock(context.Background(), db.Block{Height: 17, Hash: "ab", PowAlgo: "RXM"}); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		lookup paymentLookup
+		want   string
+	}{
+		{paymentLookup{err: fmt.Errorf("node down")}, "Search incomplete"},
+		{paymentLookup{ref: &tari.PaymentReferenceResponse{IsSpent: true, SpentHeight: 17, SpentBlockHash: []byte{0xab}}}, `href="/blocks/17"`},
+		{paymentLookup{ref: &tari.PaymentReferenceResponse{BlockHeight: 17, BlockHash: []byte{0xcc}}}, "outside verified local coverage"},
+	}
+	for _, tc := range cases {
+		s, err := New(d, nil, "", txsearch.New(d, tc.lookup), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body := getRoute(t, s.Handler(), "/search?q="+strings.Repeat("ef", 32), 200).Body.String()
+		if strings.Contains(body, `href="/blocks/0"`) || !strings.Contains(body, tc.want) || strings.Contains(body, "No kernel, output") || tc.lookup.ref.GetBlockHeight() != 0 && strings.Contains(body, `href="/blocks/17"`) {
+			t.Fatalf("incorrect reference presentation, expected %q", tc.want)
+		}
+	}
+}

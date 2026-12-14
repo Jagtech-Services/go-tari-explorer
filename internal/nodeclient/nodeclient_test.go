@@ -1,10 +1,14 @@
 package nodeclient
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"google.golang.org/grpc"
@@ -21,7 +25,11 @@ import (
 // file), replicated here for nodeclient's own new methods.
 type fakeBaseNodeServer struct {
 	tari_generated.UnimplementedBaseNodeServer
+	network            uint32
+	unsynced           bool
+	checks, statsReads atomic.Int32
 
+	hangTip      bool
 	transactions []*tari_generated.Transaction
 	stats        *tari_generated.MempoolStatsResponse
 
@@ -74,6 +82,7 @@ func (f *fakeBaseNodeServer) GetMempoolTransactions(req *tari_generated.GetMempo
 }
 
 func (f *fakeBaseNodeServer) GetMempoolStats(ctx context.Context, _ *tari_generated.Empty) (*tari_generated.MempoolStatsResponse, error) {
+	f.statsReads.Add(1)
 	if f.stats != nil {
 		return f.stats, nil
 	}
@@ -437,5 +446,58 @@ func TestGetHeaderByHash_FailsOverToSecondHost(t *testing.T) {
 	}
 	if got.GetDifficulty() != 193350 {
 		t.Errorf("expected Difficulty 193350 from the second host, got %d", got.GetDifficulty())
+	}
+}
+
+func (f *fakeBaseNodeServer) GetTipInfo(ctx context.Context, _ *tari_generated.Empty) (*tari_generated.TipInfoResponse, error) {
+	if f.hangTip {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &tari_generated.TipInfoResponse{InitialSyncAchieved: !f.unsynced, BaseNodeState: tari_generated.BaseNodeState_LISTENING, Metadata: &tari_generated.MetaData{BestBlockHeight: 42, BestBlockHash: bytes.Repeat([]byte{43}, 32), AccumulatedDifficulty: []byte{22}}}, nil
+}
+
+func TestFailoverReservesTimeForSecondary(t *testing.T) {
+	client, cleanup := startFakeServerPair(t, &fakeBaseNodeServer{hangTip: true}, &fakeBaseNodeServer{})
+	defer cleanup()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	tip, err := client.GetTipInfo(ctx)
+	if err != nil || tip.GetMetadata().GetBestBlockHeight() != 42 || client.startIndex() != 1 {
+		t.Fatalf("hung primary prevented failover: tip=%v err=%v", tip, err)
+	}
+}
+
+func TestFailoverHonorsCancellation(t *testing.T) {
+	client, cleanup := startFakeServer(t, &fakeBaseNodeServer{hangTip: true})
+	defer cleanup()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := client.GetTipInfo(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("lost cancellation: %v", err)
+	}
+}
+
+func TestPendingStreamRejectsMissingAndOversizedTransactions(t *testing.T) {
+	txs := make([]*tari_generated.Transaction, maxPendingTransactions+1)
+	for i := range txs {
+		txs[i] = &tari_generated.Transaction{Offset: []byte{1}}
+	}
+	large := &tari_generated.Transaction{Offset: make([]byte, 2<<20)}
+	for _, tc := range []struct {
+		name  string
+		items []*tari_generated.Transaction
+	}{
+		{"missing", []*tari_generated.Transaction{txs[0], nil}},
+		{"count", txs},
+		{"size", []*tari_generated.Transaction{large, large, large, large, large, large, large, large}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, cleanup := startFakeServer(t, &fakeBaseNodeServer{transactions: tc.items})
+			defer cleanup()
+			if got, err := client.GetMempoolTransactions(t.Context()); err == nil || got != nil {
+				t.Fatalf("expected failure without partial response, got %d rows err=%v", len(got), err)
+			}
+		})
 	}
 }

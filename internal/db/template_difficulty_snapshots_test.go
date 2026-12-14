@@ -63,13 +63,11 @@ func TestUpsertTemplateDifficultySnapshot_InsertsOncePerAlgoHeight(t *testing.T)
 		t.Fatal("expected first upsert for a new (algo, height) to report inserted=true")
 	}
 
-	// Re-upserting the exact same (algo, height) - simulating a poll tick where the
-	// template height hasn't advanced - must be a no-op: no new row, inserted=false,
-	// no error, and the original row's values preserved (DO NOTHING).
+	// A later correction must replace stale same-height measurements.
 	inserted, err = d.UpsertTemplateDifficultySnapshot(ctx, TemplateDifficultySnapshot{
 		Algo:             "RXM",
 		Height:           1000,
-		TargetDifficulty: 99999, // even with different values, still a no-op
+		TargetDifficulty: 99999,
 		Reward:           1,
 		RecordedAt:       recordedAt.Add(time.Second),
 	})
@@ -87,8 +85,8 @@ func TestUpsertTemplateDifficultySnapshot_InsertsOncePerAlgoHeight(t *testing.T)
 	if len(got) != 1 {
 		t.Fatalf("expected exactly 1 snapshot row after a duplicate upsert, got %d: %+v", len(got), got)
 	}
-	if got[0].TargetDifficulty != 12345 || got[0].Reward != 500000 {
-		t.Errorf("expected the original target_difficulty 12345/reward 500000 to be preserved (DO NOTHING), got %+v", got[0])
+	if got[0].TargetDifficulty != 99999 || got[0].Reward != 1 {
+		t.Errorf("expected corrected target and reward, got %+v", got[0])
 	}
 }
 

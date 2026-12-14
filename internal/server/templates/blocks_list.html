@@ -1,5 +1,7 @@
+{{define "title"}}Blocks · Tari explorer{{end}}
 {{define "content"}}
 <h2>Blocks</h2>
+{{if .State.Initialized}}<p>Indexed heights {{.State.Start}}–{{.State.Height}} · {{indexStatus .State}} · <a href="/api/ready">Sync status</a></p>{{else}}<p>Index coverage has not been verified.</p>{{end}}
 
 <h3>At a Glance &mdash; Last {{.RecentStats.SampleCount}} Blocks</h3>
 
@@ -34,7 +36,7 @@
         </table>
     </div>
     <table class="glance-table">
-        <thead><tr><th>Algo</th><th>Blocks</th><th>Diff</th><th>Current block diff</th><th>Last mined (recorded)</th><th>Last mined (real, TIP-004)</th></tr></thead>
+        <thead><tr><th>Algo</th><th>Blocks</th><th>Mean target</th><th>Next template target</th><th>Last mined target</th><th>Last adjusted target</th></tr></thead>
         <tbody>
         {{range .AlgoGlance}}
         <tr><td>{{.Algo}}</td><td>{{.CountDisplay}}</td><td>{{.AvgDifficultyDisplay}}</td><td>{{.CurrentDifficultyDisplay}}</td><td>{{.LastMinedDifficultyDisplay}}</td><td>{{.LastMinedAdjustedDifficultyDisplay}}</td></tr>
@@ -60,7 +62,7 @@
 
 <table>
     <thead>
-    <tr><th>Height</th><th>Hash</th><th>Timestamp</th><th>Algo</th><th>Difficulty</th><th>Diff (real, TIP-004)</th><th>Kernels</th><th>Outputs</th><th>Pool</th></tr>
+    <tr><th>Height</th><th>Hash</th><th>Timestamp</th><th>Algo</th><th>Target</th><th>Adjusted target</th><th>Kernels</th><th>Outputs</th><th>Pool</th></tr>
     </thead>
     <tbody id="blocks-body">
     {{template "rows" .Blocks}}
@@ -69,28 +71,28 @@
 {{end}}
 
 {{define "rows"}}
-{{range .}}
+{{range .Rows}}
 <tr>
     <td><a href="/blocks/{{.Height}}">{{.Height}}</a></td>
     <td>{{.Hash}}</td>
     <td>{{.TimeString}}</td>
     <td>{{.PowAlgo}}</td>
-    <td>{{humanize .Difficulty}}</td>
+    <td>{{.RawTarget}}</td>
     <td>{{.AdjustedDifficultyDisplay}}</td>
     <td>{{.KernelCount}}</td>
     <td>{{.OutputCount}}</td>
     <td class="{{.PoolCSSClass}}">{{.PoolDisplay}}</td>
 </tr>
 {{end}}
-{{if .}}
-{{$last := index . (sub (len .) 1)}}
+{{if .More}}
+{{$last := index .Rows (sub (len .Rows) 1)}}
 <tr id="load-more-row">
     <td colspan="9">
-        <button hx-get="/blocks/partial?before={{$last.Height}}"
+        <a href="/?before={{$last.Height}}" hx-get="/blocks/partial?before={{$last.Height}}"
                 hx-target="#load-more-row"
                 hx-swap="outerHTML">
             Load more
-        </button>
+        </a>
     </td>
 </tr>
 {{end}}

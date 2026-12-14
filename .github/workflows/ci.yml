@@ -1,24 +1,88 @@
-on:
+name: CI
+
+"on":
   push:
     branches: [main]
   pull_request:
 
-name: CI
+permissions:
+  contents: read
 
 jobs:
   build-test:
+    name: Build and race tests (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ['18', '19']
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_PASSWORD: explorer-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: '1.25'
+          go-version-file: go.mod
       - name: Build
         run: go build ./...
       - name: Vet
         run: go vet ./...
       - name: Format check
         run: |
-          diff <(gofmt -l .) <(printf '')
-      - name: Test
-        run: go test ./...
+          files=$(gofmt -l .)
+          if [[ -n "$files" ]]; then
+            echo "$files"
+            exit 1
+          fi
+      - name: Create isolated test databases
+        shell: bash
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          PG_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          set -euo pipefail
+          # The consolidated repair suite uses REWARDS. Server and database
+          # tests share TEST_POSTGRES_DSN and must run in serial packages.
+          suites=(
+            TARI_EXPLORER_TEST_POSTGRES_DSN
+            TARI_EXPLORER_TEST_DSN
+            TARI_EXPLORER_INDEXER_TEST_POSTGRES_DSN
+            TARI_EXPLORER_DIFFICULTYPOLLER_TEST_POSTGRES_DSN
+            TARI_EXPLORER_DIFFICULTY_TEST_POSTGRES_DSN
+            TARI_EXPLORER_TEMPLATE_DIFFICULTY_TEST_POSTGRES_DSN
+            TARI_EXPLORER_MEMPOOLPOLLER_TEST_POSTGRES_DSN
+            TARI_EXPLORER_MEMPOOL_TEST_POSTGRES_DSN
+            TARI_EXPLORER_REWARDS_TEST_POSTGRES_DSN
+          )
+          for i in "${!suites[@]}"; do
+            db="explorer_test_$i"
+            docker exec "$PG_CONTAINER" createdb -U postgres "$db"
+            echo "${suites[$i]}=postgres://postgres:explorer-ci@127.0.0.1:$PG_PORT/$db?sslmode=disable" >> "$GITHUB_ENV"
+          done
+      - name: Race tests with mandatory integration coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -race -count=1 -p 1 -json ./... | python3 -u -c '
+          import json, sys
+          skipped = []
+          for line in sys.stdin:
+              event = json.loads(line)
+              print(event.get("Output", ""), end="")
+              # Packages without test files emit package-level skip events.
+              if event["Action"] == "skip" and "Test" in event:
+                  skipped.append(event["Package"] + "/" + event["Test"])
+          if skipped:
+              sys.exit("Unexpected skipped tests: " + ", ".join(skipped))
+          '

@@ -1,3 +1,4 @@
+{{define "title"}}Mempool · Tari explorer{{end}}
 {{define "content"}}
 {{if .TxUnavailable}}
 <h2>Mempool (unavailable)</h2>
@@ -8,6 +9,7 @@
 {{end}}
 <nav><a href="/mempool/history">Mempool History &raquo;</a></nav>
 
+<p>Stats and pending transactions come from separate node requests and may reflect different moments.</p>
 <h3>Stats</h3>
 {{if .StatsUnavailable}}
 <p class="search-status search-unavailable">Mempool stats unavailable: no base-node GRPC host configured.</p>
@@ -27,14 +29,16 @@
 {{else if .TxError}}
 <p class="search-status search-error">{{.TxError}}</p>
 {{else if .Txs}}
+<div style="overflow:auto" tabindex="0" role="region" aria-label="Pending transactions">
 <table>
+    <caption>First kernel signature and total fee across all kernels</caption>
     <thead>
-    <tr><th>Excess Signature</th><th>Total Fee</th><th>Inputs</th><th>Outputs</th><th>Kernels</th></tr>
+    <tr><th scope="col">Excess Signature</th><th scope="col">Total Fee</th><th scope="col">Inputs</th><th scope="col">Outputs</th><th scope="col">Kernels</th></tr>
     </thead>
     <tbody>
     {{range .Txs}}
     <tr>
-        <td class="hex-cell">{{.ExcessSigShort}}</td>
+        <td class="hex-cell">{{if .ExcessSigHex}}<a href="/tx-state?excess_sig={{.ExcessSigHex}}">{{.ExcessSigShort}}</a>{{else}}n/a{{end}}</td>
         <td>{{.FeeXTM}}</td>
         <td>{{.InputCount}}</td>
         <td>{{.OutputCount}}</td>
@@ -43,6 +47,7 @@
     {{end}}
     </tbody>
 </table>
+</div>
 {{else}}
 <p class="empty-note">No pending transactions.</p>
 {{end}}

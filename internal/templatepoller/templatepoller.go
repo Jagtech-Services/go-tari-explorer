@@ -1,34 +1,13 @@
-// Package templatepoller implements the tick-and-upsert loop behind
-// cmd/template-difficulty-poller: on a configurable interval, fetch the LIVE base
-// node's current block template for each of the 4 pow-algos (GetNewBlockTemplate, via
-// internal/nodeclient - a real GRPC call, not a read of this repo's already-indexed
-// `blocks` table) and upsert a new template_difficulty_snapshots row for each one.
-//
-// This is the forward-looking counterpart to internal/difficultypoller:
-// difficultypoller reads the difficulty already stamped on an algo's most-recently
-// INDEXED block (a block that was already mined); this package reads the target
-// difficulty for the NEXT block an algo hasn't mined yet, straight off the live
-// daemon's block-template RPC. Because of that, this package's shape mirrors
-// internal/mempoolpoller (which also polls a live GRPC source every tick) rather than
-// difficultypoller's DB-only shape: Poller needs both a live-node Fetcher and a
-// SnapshotUpserter, expressed as small interfaces so tests can substitute fakes for
-// both instead of requiring a live GRPC connection or a real Postgres database (see
-// templatepoller_test.go).
-//
-// Unlike difficultypoller.Poller.Tick (which only upserts algos whose fetched height
-// actually appears in its Source's result set), this Tick always calls
-// UpsertTemplateDifficultySnapshot for every algo it successfully fetches a template
-// for, every tick - deliberately not tracking per-algo "have we seen this height
-// already" state itself. Idempotency is entirely the DB layer's job (ON CONFLICT
-// (algo, height) DO NOTHING - see migrations/0009_template_difficulty_snapshots.up.sql
-// and db.UpsertTemplateDifficultySnapshot), so re-upserting an unchanged height on
-// every 1s tick is cheap and correct rather than a bug to optimize away here.
+// Package templatepoller observes each algorithm’s next adjusted target.
+// Samples at the same height refresh their timestamp and can correct values.
+// Publication and display both check the indexed parent.
 package templatepoller
 
 import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
@@ -103,14 +82,7 @@ func (p *Poller) now() time.Time {
 	return time.Now().UTC()
 }
 
-// Tick fetches the current block template for each of the 4 pow-algos from p.Fetcher
-// and upserts a template_difficulty_snapshots row for each one via p.DB (ON CONFLICT
-// (algo, height) DO NOTHING - see db.UpsertTemplateDifficultySnapshot). Returns the
-// number of rows actually inserted (0 on a tick where no algo's template height
-// changed, the common case between blocks) and the first fetch/upsert error
-// encountered, if any - matching difficultypoller.Poller.Tick's exact aggregation
-// style: a single algo's fetch or upsert failure is recorded but does NOT stop the
-// remaining algos in the same tick from being attempted.
+// Tick polls all four algorithms independently and reports new heights.
 func (p *Poller) Tick(ctx context.Context) (inserted int, err error) {
 	now := p.now()
 	var firstErr error
@@ -124,11 +96,21 @@ func (p *Poller) Tick(ctx context.Context) (inserted int, err error) {
 			continue
 		}
 
+		header, miner := resp.GetNewBlockTemplate().GetHeader(), resp.GetMinerData()
+		if header == nil || header.GetHeight() == 0 || header.GetHeight() > math.MaxInt64 || len(header.GetPrevHash()) != 32 || miner.GetTargetDifficulty() == 0 ||
+			(miner.GetAlgo() != nil && miner.GetAlgo().GetPowAlgo() != m.RPCAlgo) ||
+			(header.GetPow() != nil && header.GetPow().GetPowAlgo() != uint64(m.RPCAlgo)) {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("templatepoller: invalid %s template", m.Algo)
+			}
+			continue
+		}
 		snapshot := db.TemplateDifficultySnapshot{
+			ParentHash:       fmt.Sprintf("%x", resp.GetNewBlockTemplate().GetHeader().GetPrevHash()),
 			Algo:             string(m.Algo),
 			Height:           int64(resp.GetNewBlockTemplate().GetHeader().GetHeight()),
-			TargetDifficulty: int64(resp.GetMinerData().GetTargetDifficulty()),
-			Reward:           int64(resp.GetMinerData().GetReward()),
+			TargetDifficulty: resp.GetMinerData().GetTargetDifficulty(),
+			Reward:           resp.GetMinerData().GetReward(),
 			RecordedAt:       now,
 		}
 		ok, uerr := p.DB.UpsertTemplateDifficultySnapshot(ctx, snapshot)

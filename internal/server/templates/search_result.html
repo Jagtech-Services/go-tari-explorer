@@ -1,7 +1,8 @@
+{{define "title"}}Transaction search · Tari explorer{{end}}
 {{define "content"}}
 <h2>Search</h2>
 <form action="/search" method="get" class="search-form">
-    <input type="text" name="q" value="{{.Query}}" placeholder="kernel excess signature, UTXO commitment, or payment reference (hex)" size="60">
+    <input type="text" aria-label="Transaction search" name="q" value="{{.Query}}" placeholder="kernel excess signature, UTXO commitment, or payment reference (hex)" size="60">
     <button type="submit">Search</button>
 </form>
 
@@ -12,9 +13,9 @@
     <p class="search-status search-error">{{.Error}}</p>
     {{else if .Result.Found}}
     <div class="search-status search-found">
-        <p>Match found: <strong>{{.Result.Kind}}</strong> ({{.Result.Source}} lookup)</p>
+        <p>Match found: <strong>{{.Result.Kind}}</strong> ({{.Result.Source}} lookup at {{.Observed}})</p>
         <table>
-            <tr><th>Block Height</th><td><a href="/blocks/{{.Result.BlockHeight}}">{{.Result.BlockHeight}}</a></td></tr>
+            <tr><th>Block Height</th><td>{{if .CanLink}}<a href="/blocks/{{.Result.BlockHeight}}">{{.Result.BlockHeight}}</a>{{else if .CreationKnown}}{{.Result.BlockHeight}} (live result, outside verified local coverage){{else}}Creation unknown{{end}}</td></tr>
             {{if .Result.BlockHash}}<tr><th>Block Hash</th><td>{{.Result.BlockHash}}</td></tr>{{end}}
             {{if .Result.Kernel}}
             <tr><th>Kernel Index</th><td>{{.Result.Kernel.Index}}</td></tr>
@@ -25,7 +26,8 @@
             <tr><th>Output Type</th><td>{{.Result.Output.OutputType}}</td></tr>
             {{end}}
             {{if .Result.PaymentReference}}
-            <tr><th>Mined Timestamp</th><td>{{.Result.PaymentReference.GetMinedTimestamp}}</td></tr>
+            {{if .Result.PaymentReference.GetMinedTimestamp}}<tr><th>Mined timestamp (Unix seconds)</th><td>{{.Result.PaymentReference.GetMinedTimestamp}}</td></tr>{{end}}
+            {{if .Result.PaymentReference.GetIsSpent}}<tr><th>Spent at height</th><td>{{if .SpendLink}}<a href="/blocks/{{.Result.PaymentReference.GetSpentHeight}}">{{.Result.PaymentReference.GetSpentHeight}}</a>{{else if .Result.PaymentReference.GetSpentHeight}}{{.Result.PaymentReference.GetSpentHeight}} (live only){{else}}Unknown{{end}}</td></tr>{{end}}
             <tr><th>Is Spent</th><td>{{.Result.PaymentReference.GetIsSpent}}</td></tr>
             {{end}}
         </table>
@@ -33,6 +35,8 @@
         <p><a href="/tx-state?excess_sig={{printf "%x%x" .Result.Kernel.ExcessSigNonce .Result.Kernel.ExcessSigSignature}}">Check live transaction status &rarr;</a></p>
         {{end}}
     </div>
+    {{else if .IndexedOnly}}
+    <p class="search-status">No match in the local index. Live lookup is unavailable.</p>
     {{else}}
     <p class="search-status search-not-found">No kernel, output, or payment reference found for "{{.Query}}".</p>
     {{end}}

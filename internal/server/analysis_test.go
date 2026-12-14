@@ -21,15 +21,18 @@ func testDSN() string {
 }
 
 // openTestDB connects to testDSN(), runs migrations, and truncates every table these
-// tests touch so each test starts from a clean slate. Skips the test (not fails) if
-// the database isn't reachable, matching internal/db's own openTestDB helper.
+// tests touch so each test starts from a clean slate. A missing default local database may skip a test.
+// An explicitly configured but unreachable test database always fails it.
 func openTestDB(t *testing.T) *db.DB {
 	t.Helper()
 	ctx := context.Background()
 
 	d, err := db.Connect(ctx, testDSN())
 	if err != nil {
-		t.Skipf("server: test postgres not reachable at %s: %v", testDSN(), err)
+		if os.Getenv("TARI_EXPLORER_TEST_POSTGRES_DSN") != "" {
+			t.Fatal("server: configured test postgres is not reachable")
+		}
+		t.Skip("server: local test postgres is unavailable")
 	}
 	t.Cleanup(d.Close)
 
@@ -42,27 +45,10 @@ func openTestDB(t *testing.T) *db.DB {
 	return d
 }
 
-// seedBlock inserts a minimal valid `blocks` row at height, matching internal/db's own
-// seedBlock test helper shape.
+// seedBlock inserts a connected RXM fixture, spaced 30 seconds apart.
 func seedBlock(t *testing.T, d *db.DB, height uint64) {
 	t.Helper()
-	err := d.UpsertBlock(context.Background(), db.Block{
-		Height:            height,
-		Hash:              "aa",
-		PrevHash:          "bb",
-		OutputMr:          []byte{},
-		BlockOutputMr:     []byte{},
-		KernelMr:          []byte{},
-		InputMr:           []byte{},
-		TotalKernelOffset: []byte{},
-		TotalScriptOffset: []byte{},
-		ValidatorNodeMr:   []byte{},
-		PowData:           []byte{},
-		PowAlgo:           "RXM",
-	})
-	if err != nil {
-		t.Fatalf("server: seed block %d: %v", height, err)
-	}
+	seedBlockFull(t, d, height, "RXM", nil, 0)
 }
 
 // TestParseAnalysisParams_NoParams_DefaultsToLast10000Blocks proves that with no
@@ -74,7 +60,10 @@ func TestParseAnalysisParams_NoParams_DefaultsToLast10000Blocks(t *testing.T) {
 
 	s := &Server{DB: d}
 	r := httptest.NewRequest("GET", "/analysis/algo-distribution", nil)
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(httptest.NewRecorder(), r)
+	if !ok {
+		t.Fatal("unexpected rejection")
+	}
 
 	if p.To != 50_000 {
 		t.Errorf("To = %d, want 50000", p.To)
@@ -96,7 +85,10 @@ func TestParseAnalysisParams_ExplicitFromZero_OverridesDefault(t *testing.T) {
 
 	s := &Server{DB: d}
 	r := httptest.NewRequest("GET", "/analysis/algo-distribution?from=0", nil)
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(httptest.NewRecorder(), r)
+	if !ok {
+		t.Fatal("unexpected rejection")
+	}
 
 	if p.From != 0 {
 		t.Errorf("From = %d, want 0 (explicit override)", p.From)
@@ -115,7 +107,10 @@ func TestParseAnalysisParams_ShortHistory_FromDefaultsToZero(t *testing.T) {
 
 	s := &Server{DB: d}
 	r := httptest.NewRequest("GET", "/analysis/algo-distribution", nil)
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(httptest.NewRecorder(), r)
+	if !ok {
+		t.Fatal("unexpected rejection")
+	}
 
 	if p.From != 0 {
 		t.Errorf("From = %d, want 0 (chain shorter than default window)", p.From)
@@ -125,41 +120,40 @@ func TestParseAnalysisParams_ShortHistory_FromDefaultsToZero(t *testing.T) {
 	}
 }
 
-// TestParseAnalysisParams_EmptyTable_FromAndToDefaultsUnaffected proves the pre-
-// existing empty-table behavior (To falls back to defaultAnalysisToHeight) is
-// unchanged, and From still defaults to 0 rather than erroring/underflowing.
-func TestParseAnalysisParams_EmptyTable_FromAndToDefaultsUnaffected(t *testing.T) {
+func TestParseAnalysisParams_EmptyTable_ZeroBounds(t *testing.T) {
 	d := openTestDB(t)
 
 	s := &Server{DB: d}
 	r := httptest.NewRequest("GET", "/analysis/algo-distribution", nil)
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(httptest.NewRecorder(), r)
+	if !ok {
+		t.Fatal("unexpected rejection")
+	}
 
 	if p.From != 0 {
 		t.Errorf("From = %d, want 0 (empty table)", p.From)
 	}
-	if p.To != defaultAnalysisToHeight {
-		t.Errorf("To = %d, want %d", p.To, defaultAnalysisToHeight)
+	if p.To != 0 {
+		t.Errorf("To = %d, want %d", p.To, 0)
 	}
 }
 
-// TestParseAnalysisParams_ExplicitToOnly_FromStillDefaultsFromMaxHeight proves that
-// when only ?to= is explicit (and from is absent), From's default still derives from
-// MaxIndexedHeight via its own call (the shared-call optimization only applies when
-// both from and to are absent).
-func TestParseAnalysisParams_ExplicitToOnly_FromStillDefaultsFromMaxHeight(t *testing.T) {
+func TestParseAnalysisParams_ExplicitToOnly_FromRelativeToRequestedEnd(t *testing.T) {
 	d := openTestDB(t)
 	seedBlock(t, d, 50_000)
 
 	s := &Server{DB: d}
 	r := httptest.NewRequest("GET", "/analysis/algo-distribution?to=12345", nil)
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(httptest.NewRecorder(), r)
+	if !ok {
+		t.Fatal("unexpected rejection")
+	}
 
 	if p.To != 12345 {
 		t.Errorf("To = %d, want 12345 (explicit)", p.To)
 	}
-	if p.From != 40_000 {
-		t.Errorf("From = %d, want 40000 (still derived from MaxIndexedHeight)", p.From)
+	if p.From != 2345 {
+		t.Errorf("From = %d, want 2345", p.From)
 	}
 }
 

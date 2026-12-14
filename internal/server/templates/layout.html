@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <title>go-tari-explorer</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{block "title" .}}Tari explorer{{end}}</title>
     <script src="https://unpkg.com/htmx.org@1.9.12"></script>
     <style>
         body { font-family: monospace; margin: 2rem; background: #0f0f12; color: #e6e6e6; }
@@ -32,7 +33,7 @@
         .glance-table th { color: #999; }
         .nav-search { display: inline-flex; margin-left: 0.5rem; }
         .nav-search input { background: #1a1a1e; color: #e6e6e6; border: 1px solid #444; padding: 0.2rem 0.5rem; }
-        .nav-search button { padding: 0.2rem 0.6rem; }
+        .nav-search button { white-space: nowrap; padding: 0.2rem 0.6rem; }
         .search-form { margin: 1rem 0; }
         .search-form input { background: #1a1a1e; color: #e6e6e6; border: 1px solid #444; padding: 0.4rem 0.6rem; }
         .search-status { padding: 0.6rem 0.8rem; margin-top: 0.5rem; border: 1px solid #333; }
@@ -45,6 +46,23 @@
         .tx-state-MEMPOOL { color: #ffd57f; }
         .tx-state-MINED { color: #7fffa0; }
         .tx-state-UNKNOWN, .tx-state-NOT_STORED { color: #888; }
+        * { box-sizing: border-box; }
+        body { margin: 1.25rem auto; max-width: 96rem; padding: 0 1rem; line-height: 1.45; overflow-wrap: anywhere; }
+        table { display: block; overflow-x: auto; max-width: 100%; }
+        td, th { white-space: nowrap; }
+        .glance-pool-split, .glance-table, .stat-column { min-width: 0; max-width: 100%; }
+        .nav-search, input { max-width: 100%; }
+        .nav-search { margin: .5rem 0; }
+        input { min-width: 0; }
+        .pool-external { color: #e6e6e6; }
+        @media(max-width: 780px) {
+            .glance-pool-split { display: block; }
+            .glance-row { display: block; }
+            .glance-table { margin-bottom: 1rem; }
+            th, td, .glance-table th, .glance-table td { padding: .4rem; }
+            input, button { font-size: 1rem; }
+            h1 { font-size: 1.35rem; }
+        }
     </style>
 </head>
 <body>
@@ -52,7 +70,7 @@
 <nav>
     <a href="/">Blocks</a> | <a href="/pool-stats">Pool Stats</a> | <a href="/analysis">Analysis</a> | <a href="/mempool">Mempool</a> | <a href="/search">Search</a> | <a href="/api/docs">API Docs</a>
     <form action="/search" method="get" class="nav-search">
-        <input type="text" name="q" placeholder="search (excess sig / commitment / payment ref)" size="36">
+        <input type="text" aria-label="Transaction search" name="q" placeholder="search (excess sig / commitment / payment ref)" size="36">
         <button type="submit">Go</button>
     </form>
 </nav>

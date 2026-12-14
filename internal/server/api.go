@@ -21,6 +21,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +29,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"gopkg.in/yaml.v3"
@@ -92,7 +94,7 @@ func (s *Server) handleAPIBlocks(w http.ResponseWriter, r *http.Request) {
 	before := int64(math.MaxInt64)
 	if raw := r.URL.Query().Get("before"); raw != "" {
 		v, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil {
+		if err != nil || v < 0 {
 			writeJSONError(w, http.StatusBadRequest, "invalid before parameter")
 			return
 		}
@@ -110,20 +112,14 @@ func (s *Server) handleAPIBlocks(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "failed to load blocks")
 		return
 	}
-	if blocks == nil {
-		blocks = []db.Block{}
-	}
-	writeJSON(w, http.StatusOK, blocks)
+	writeJSON(w, http.StatusOK, project(blocks, exactBlock))
 }
 
-// apiBlockDetail is the GET /api/blocks/{height} response body: the raw db.Block plus
-// its per-kernel/per-output breakdown, mirroring handleBlockDetail's (GET
-// /blocks/{height}) three DB calls (s.DB.GetBlock/GetKernelsForBlock/
-// GetOutputsForBlock) exactly.
+// apiBlockDetail combines one snapshot with lossless decimal projections.
 type apiBlockDetail struct {
-	Block   db.Block    `json:"block"`
-	Kernels []db.Kernel `json:"kernels"`
-	Outputs []db.Output `json:"outputs"`
+	Block   apiBlock    `json:"block"`
+	Kernels []apiKernel `json:"kernels"`
+	Outputs []apiOutput `json:"outputs"`
 }
 
 // handleAPIBlockDetail serves GET /api/blocks/{height}: see apiBlockDetail's doc
@@ -131,13 +127,14 @@ type apiBlockDetail struct {
 // errors.Is(err, pgx.ErrNoRows) check handleBlockDetail already uses.
 func (s *Server) handleAPIBlockDetail(w http.ResponseWriter, r *http.Request) {
 	heightStr := r.PathValue("height")
-	height, err := strconv.ParseUint(heightStr, 10, 64)
+	height, err := strconv.ParseUint(heightStr, 10, 63)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid block height")
 		return
 	}
 
-	block, err := s.DB.GetBlock(r.Context(), height)
+	detail, err := s.DB.BlockDetail(r.Context(), height)
+	block := detail.Block
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "block not found")
@@ -148,26 +145,11 @@ func (s *Server) handleAPIBlockDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	kernels, err := s.DB.GetKernelsForBlock(r.Context(), height)
-	if err != nil {
-		log.Printf("server: api: get kernels for block %d: %v", height, err)
-		writeJSONError(w, http.StatusInternalServerError, "failed to load kernels")
-		return
-	}
-	outputs, err := s.DB.GetOutputsForBlock(r.Context(), height)
-	if err != nil {
-		log.Printf("server: api: get outputs for block %d: %v", height, err)
-		writeJSONError(w, http.StatusInternalServerError, "failed to load outputs")
-		return
-	}
-	if kernels == nil {
-		kernels = []db.Kernel{}
-	}
-	if outputs == nil {
-		outputs = []db.Output{}
-	}
-
-	writeJSON(w, http.StatusOK, apiBlockDetail{Block: block, Kernels: kernels, Outputs: outputs})
+	writeJSON(w, http.StatusOK, apiBlockDetail{
+		Block:   exactBlock(block),
+		Kernels: project(detail.Kernels, func(k db.Kernel) apiKernel { return apiKernel{k, k.Fee, k.LockHeight} }),
+		Outputs: project(detail.Outputs, func(o db.Output) apiOutput { return apiOutput{o, o.Maturity} }),
+	})
 }
 
 // ---- GET /api/pool-stats ----
@@ -218,7 +200,10 @@ func (s *Server) handleAPIPoolStats(w http.ResponseWriter, r *http.Request) {
 // array of db.AlgoBucketRow, mirroring handleAnalysisAlgoDistribution's
 // s.DB.AlgoBucketCounts call.
 func (s *Server) handleAPIAnalysisAlgoDistribution(w http.ResponseWriter, r *http.Request) {
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(w, r)
+	if !ok {
+		return
+	}
 	rows, err := s.DB.AlgoBucketCounts(r.Context(), p.BucketSize, p.From, p.To)
 	if err != nil {
 		log.Printf("server: api: analysis algo distribution: %v", err)
@@ -236,7 +221,10 @@ func (s *Server) handleAPIAnalysisAlgoDistribution(w http.ResponseWriter, r *htt
 // s.DB.PoolShareBucketCounts call (same analysis.DefaultTopPools/
 // analysis.DefaultPoolTagMappings defaults).
 func (s *Server) handleAPIAnalysisPoolShare(w http.ResponseWriter, r *http.Request) {
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(w, r)
+	if !ok {
+		return
+	}
 	rows, err := s.DB.PoolShareBucketCounts(r.Context(), p.BucketSize, p.From, p.To, analysis.DefaultTopPools, analysis.DefaultPoolTagMappings)
 	if err != nil {
 		log.Printf("server: api: analysis pool share: %v", err)
@@ -257,7 +245,10 @@ func (s *Server) handleAPIAnalysisPoolShare(w http.ResponseWriter, r *http.Reque
 // no pool can be resolved (absent AND no default mapping configured), responds 400
 // with a JSON error rather than querying with an empty pool value.
 func (s *Server) handleAPIAnalysisPoolAlgoBreakdown(w http.ResponseWriter, r *http.Request) {
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(w, r)
+	if !ok {
+		return
+	}
 	pool := parsePoolAlgoBreakdownPool(r)
 	if pool == "" {
 		writeJSONError(w, http.StatusBadRequest, "no pool specified and no default pool tag mapping configured")
@@ -280,7 +271,10 @@ func (s *Server) handleAPIAnalysisPoolAlgoBreakdown(w http.ResponseWriter, r *ht
 // s.DB.BlockTimeDeltaBuckets call (the same one that feeds that HTML view's per-bucket
 // data table) rather than analysis.BlockTime's chart-shaped Points/summary return.
 func (s *Server) handleAPIAnalysisBlockTime(w http.ResponseWriter, r *http.Request) {
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(w, r)
+	if !ok {
+		return
+	}
 	rows, err := s.DB.BlockTimeDeltaBuckets(r.Context(), p.BucketSize, p.From, p.To)
 	if err != nil {
 		log.Printf("server: api: analysis block time: %v", err)
@@ -299,7 +293,10 @@ func (s *Server) handleAPIAnalysisBlockTime(w http.ResponseWriter, r *http.Reque
 // blocks - see DifficultyBucketRow's own doc comment for why that must never be
 // coerced to 0.0.
 func (s *Server) handleAPIAnalysisDifficulty(w http.ResponseWriter, r *http.Request) {
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(w, r)
+	if !ok {
+		return
+	}
 	rows, err := s.DB.DifficultyBucketAvg(r.Context(), p.BucketSize, p.From, p.To)
 	if err != nil {
 		log.Printf("server: api: analysis difficulty: %v", err)
@@ -318,17 +315,17 @@ func (s *Server) handleAPIAnalysisDifficulty(w http.ResponseWriter, r *http.Requ
 // newRewardsTableView), mirroring handleAnalysisRewardsByAlgo's
 // s.DB.RewardBucketCountsByAlgo call.
 func (s *Server) handleAPIAnalysisRewardsByAlgo(w http.ResponseWriter, r *http.Request) {
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(w, r)
+	if !ok {
+		return
+	}
 	rows, err := s.DB.RewardBucketCountsByAlgo(r.Context(), p.BucketSize, p.From, p.To)
 	if err != nil {
 		log.Printf("server: api: analysis rewards by algo: %v", err)
 		writeJSONError(w, http.StatusInternalServerError, "unable to load chart data")
 		return
 	}
-	if rows == nil {
-		rows = []db.RewardBucketRow{}
-	}
-	writeJSON(w, http.StatusOK, rows)
+	writeJSON(w, http.StatusOK, project(rows, func(v db.RewardBucketRow) apiRewardAlgo { return apiRewardAlgo{v, v.RXM, v.RXT, v.C29, v.SHA3X} }))
 }
 
 // handleAPIAnalysisRewardsByPool serves GET /api/analysis/rewards-by-pool: a JSON
@@ -337,17 +334,17 @@ func (s *Server) handleAPIAnalysisRewardsByAlgo(w http.ResponseWriter, r *http.R
 // handleAnalysisRewardsByPool's s.DB.RewardBucketCountsByPool call (same
 // analysis.DefaultTopPools/analysis.DefaultPoolTagMappings defaults).
 func (s *Server) handleAPIAnalysisRewardsByPool(w http.ResponseWriter, r *http.Request) {
-	p := s.parseAnalysisParams(r)
+	p, ok := s.analysisRequest(w, r)
+	if !ok {
+		return
+	}
 	rows, err := s.DB.RewardBucketCountsByPool(r.Context(), p.BucketSize, p.From, p.To, analysis.DefaultTopPools, analysis.DefaultPoolTagMappings)
 	if err != nil {
 		log.Printf("server: api: analysis rewards by pool: %v", err)
 		writeJSONError(w, http.StatusInternalServerError, "unable to load chart data")
 		return
 	}
-	if rows == nil {
-		rows = []db.RewardPoolBucketRow{}
-	}
-	writeJSON(w, http.StatusOK, rows)
+	writeJSON(w, http.StatusOK, project(rows, func(v db.RewardPoolBucketRow) apiRewardPool { return apiRewardPool{v, v.Reward} }))
 }
 
 // ---- GET /api/tip-info ----
@@ -430,11 +427,13 @@ func (s *Server) handleAPITipInfo(w http.ResponseWriter, r *http.Request) {
 // those are optional dependencies (s.Node/s.PoolStats may be legitimately nil) whose
 // absence isn't this process being unhealthy.
 func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.DB.MaxIndexedHeight(r.Context()); err != nil {
+	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+	defer cancel()
+	if _, err := s.DB.MaxIndexedHeight(ctx); err != nil {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status":   "ok",
 			"database": "degraded",
-			"error":    err.Error(),
+			"error":    "database query failed",
 		})
 		return
 	}

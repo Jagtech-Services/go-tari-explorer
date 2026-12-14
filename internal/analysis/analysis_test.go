@@ -2,6 +2,7 @@ package analysis
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"testing"
 
@@ -21,15 +22,17 @@ func testDSN() string {
 
 // setupTestDB connects to testDSN, runs migrations, and truncates `blocks` so each test
 // starts from a clean slate (tests in this package run sequentially and share the same
-// database, matching how a real single-writer indexer would populate it). Skips the
-// test (not fails) if the database is unreachable, so this suite doesn't break CI
-// environments without a live Postgres.
+// database, matching how a real single-writer indexer would populate it). An explicitly configured but
+// unreachable test database always fails the test.
 func setupTestDB(t *testing.T) *db.DB {
 	t.Helper()
 	ctx := context.Background()
 	database, err := db.Connect(ctx, testDSN())
 	if err != nil {
-		t.Skipf("analysis: skipping DB-backed test, cannot connect to %s: %v", testDSN(), err)
+		if os.Getenv("TARI_EXPLORER_TEST_DSN") != "" {
+			t.Fatal("analysis: configured test postgres is not reachable")
+		}
+		t.Skip("analysis: local test postgres is unavailable")
 	}
 	if err := database.Migrate(ctx); err != nil {
 		database.Close()
@@ -46,12 +49,12 @@ func setupTestDB(t *testing.T) *db.DB {
 // seedBlock inserts one fixture block row with the fields the analysis queries care
 // about (height, timestamp, pow_algo, difficulty, pool_tag); every other Block field is
 // left at its zero value since none of the analysis queries touch them.
-func seedBlock(t *testing.T, database *db.DB, height uint64, timestamp int64, powAlgo string, difficulty int64, poolTag *string) {
+func seedBlock(t *testing.T, database *db.DB, height uint64, timestamp int64, powAlgo string, difficulty uint64, poolTag *string) {
 	t.Helper()
 	b := db.Block{
 		Height:            height,
-		Hash:              "hash",
-		PrevHash:          "prev",
+		Hash:              fmt.Sprintf("%064x", height+1),
+		PrevHash:          fmt.Sprintf("%064x", height),
 		Timestamp:         timestamp,
 		OutputMr:          []byte{},
 		BlockOutputMr:     []byte{},
@@ -315,14 +318,19 @@ func TestBlockTime(t *testing.T) {
 	seedBlock(t, database, 2, 1030, "RXM", 100, nil) // delta 20
 	seedBlock(t, database, 3, 1060, "RXM", 100, nil) // delta 30
 
-	points, summary, err := BlockTime(ctx, database, 1000, 0, 3)
+	rows, err := database.BlockTimeDeltaBuckets(ctx, 1000, 0, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	points := BlockTimePoints(rows)
+	summary, err := database.BlockTimeSummary(ctx, 0, 3)
 	if err != nil {
 		t.Fatalf("BlockTime: %v", err)
 	}
 	if len(points) != 1 {
 		t.Fatalf("len(points) = %d, want 1", len(points))
 	}
-	if got := points[0].Series[blockTimeSeriesName]; got != 20 {
+	if got := points[0].Series[BlockTimeSeriesName]; got != 20 {
 		t.Errorf("median block time = %v, want 20", got)
 	}
 	if summary.SampleCount != 3 {
@@ -349,15 +357,20 @@ func TestBlockTime_NoSamples(t *testing.T) {
 	// Single block with no predecessor row -> zero usable samples.
 	seedBlock(t, database, 500, 1000, "RXM", 100, nil)
 
-	points, summary, err := BlockTime(ctx, database, 1000, 0, 999)
+	rows, err := database.BlockTimeDeltaBuckets(ctx, 1000, 0, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	points := BlockTimePoints(rows)
+	summary, err := database.BlockTimeSummary(ctx, 0, 999)
 	if err != nil {
 		t.Fatalf("BlockTime: %v", err)
 	}
 	if len(points) != 1 {
 		t.Fatalf("len(points) = %d, want 1", len(points))
 	}
-	if got := points[0].Series[blockTimeSeriesName]; got != 0 {
-		t.Errorf("median block time with no samples = %v, want 0", got)
+	if got, ok := points[0].Series[BlockTimeSeriesName]; ok {
+		t.Errorf("median block time with no samples = %v, want absent", got)
 	}
 	if summary.SampleCount != 0 {
 		t.Errorf("summary.SampleCount = %d, want 0", summary.SampleCount)
@@ -367,14 +380,6 @@ func TestBlockTime_NoSamples(t *testing.T) {
 	}
 }
 
-// TestBlockTime_BucketMeanStdDevMax proves db.BlockTimeDeltaBuckets' per-bucket
-// mean/median/stddev/max fields (added alongside the existing MedianSeconds/
-// SampleCount for the block-time data table - see internal/server's
-// newBlockTimeBucketTableView) come back correct, using the exact same fixture blocks
-// (heights 0-3, deltas 10/20/30) as TestBlockTime above, via a direct
-// db.BlockTimeDeltaBuckets call - the same parallel/direct-call pattern
-// handleAnalysisBlockTime now uses in production to get raw per-bucket rows for the
-// table alongside analysis.BlockTime's chart Points.
 func TestBlockTime_BucketMeanStdDevMax(t *testing.T) {
 	database := setupTestDB(t)
 	ctx := context.Background()
@@ -415,7 +420,7 @@ func TestBlockTime_BucketMeanStdDevMax(t *testing.T) {
 // MeanSeconds/MedianSeconds/StdDevSeconds/MaxSeconds all come back nil (not, say, a
 // pointer to 0.0) and SampleCount is 0, via a direct db.BlockTimeDeltaBuckets call -
 // parallel to TestBlockTime_NoSamples above, which covers the same zero-sample shape
-// via analysis.BlockTime's chart-Points/summary return instead.
+// via the chart points and summary.
 func TestBlockTime_BucketMeanStdDevMax_NoSamples(t *testing.T) {
 	database := setupTestDB(t)
 	ctx := context.Background()
@@ -653,5 +658,37 @@ func TestRewardsByPool_TopNFoldsIntoOther(t *testing.T) {
 	}
 	if series["other"] != 500_000 {
 		t.Errorf("other = %v, want 500000", series["other"])
+	}
+}
+
+func TestRewardCoverageAndExactAmounts(t *testing.T) {
+	const amount = uint64(1<<53 + 1)
+	p := rewardPoint(10, map[string]uint64{"pool": amount, "incomplete": 100, "zero": 0}, map[string]int64{"incomplete": 1})
+	if p.Exact["pool"] != amount {
+		t.Fatalf("lost amount precision: %v", p.Exact)
+	}
+	if _, ok := p.Series["incomplete"]; ok {
+		t.Error("partial sum plotted as full reward")
+	}
+	if v, ok := p.Series["zero"]; !ok || v != 0 {
+		t.Error("zero is not a missing sample")
+	}
+}
+
+func TestSupportXTMSpecificTags(t *testing.T) {
+	d := setupTestDB(t)
+	for i, tag := range []string{"supportxtm-rxm", "supportxtm-rxt", "supportxtm-c29", "supportxtm-sha3x", "GCPOOL-SOLO", "SupportXTM", "supportxtm-different"} {
+		seedBlock(t, d, uint64(i), int64(i), "RXM", 10, &tag)
+	}
+	points, _, err := PoolShare(t.Context(), d, 100, 0, 99, 8, DefaultPoolTagMappings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(points) != 1 || points[0].Series["SupportXTM"] != 6 || points[0].Series["supportxtm-different"] != 1 {
+		t.Fatalf("share=%v", points)
+	}
+	scoped, _, err := PoolAlgoBreakdown(t.Context(), d, 100, 0, 99, DefaultPoolTagMappings, "SupportXTM")
+	if err != nil || len(scoped) != 1 || scoped[0].Series["RXM"] != 6 {
+		t.Fatalf("breakdown=%v err=%v", scoped, err)
 	}
 }

@@ -30,63 +30,15 @@ const DefaultBucketSize = 1000
 // the long tail beyond that is exactly what "other" exists to absorb.
 const DefaultTopPools = 8
 
-// DefaultPoolTagMappings is the "known tag-family -> canonical display name" mapping
-// (see db.PoolTagMapping) used by the pool-share chart and the per-pool algo-breakdown
-// view to fold a single pool operator's per-node/per-worker pool_tag values into one
-// display series, rather than one series per physical node.
-//
-// This is a general, data-driven mechanism, not a one-off special case for the repo
-// owner's own pool: any other pool operator whose pool_tag values fragment the same
-// way (shared prefix, per-node/per-worker suffix) can be added here as one more
-// {MatchPrefix, CanonicalName} entry - no code changes required in db/analysis/server.
-//
-// There are two entries below, both the repo owner's own pool infrastructure:
-//
-// WUF -> "Jagtech": verified directly against live production data (query:
-// `SELECT DISTINCT pool_tag FROM blocks WHERE pool_tag LIKE 'WUF%'` against the
-// tari_explorer database, 2026-08-23) that the WUF prefix covers every currently
-// fragmented pool_tag family in the table (active node family "Jagtech", legacy/
-// inactive node names "Ahri"/"Nytro"/"Taila"/"Ara-Ayn"/"Nia-Mio"/"Stratum"/
-// "Graha'tia"/"Y'shtola") - all of it the same pool operator's infrastructure sharing
-// the "WUF" coinbase-extra prefix - and that no other pool currently listed in
-// prefixTable (e.g. pool.kryptex.com) exhibits this problem, so it needs no entry here.
-//
-// supportxtm- -> "SupportXTM": the second own-pool prefix, covering the four
-// per-algo default tags go-crypto-pool's leaf-solo/leaf-direct binaries emit
-// ("supportxtm-sha3x", "supportxtm-c29", "supportxtm-rxt", "supportxtm-rxm" - see
-// poolattr.go's ownPoolTags doc comment for the full derivation). This prefix-fold
-// only works correctly because poolattr's own-pool table now truncates each of those
-// four tags to its own exact byte length before storing PoolTag, making every stored
-// supportxtm-* value exact and stable; before that (i.e. before this change, back
-// when these landed in poolattr's unknown-tag fallback bucket) the fallback path
-// would have appended whatever variable-length worker-id/nonce-buffer garbage
-// followed the tag, fragmenting this prefix into many spurious distinct pool_tag
-// values the same way WUF's doc comment above describes almost happening for WUF.
-//
-// GCPOOL-SOLO -> "SupportXTM": a third own-pool prefix, folding into the SAME
-// canonicalName as supportxtm- above rather than getting its own - it's
-// go-crypto-pool's legacy pre-algo-aware default tag (see poolattr.go's ownPoolTags
-// doc comment for the full derivation/citation), same infra/operator as
-// supportxtm-*, just an older tag generation. It needs its own MatchPrefix entry
-// since it doesn't share the "supportxtm-" literal prefix, but folding it into the
-// same "SupportXTM" series keeps historical and current blocks from this infra
-// grouped together on the pool-share/algo-breakdown charts. Only ~35 historical
-// blocks are affected.
-//
-// Jagtech -> "Jagtech": a fourth own-pool prefix, folding into the SAME
-// canonicalName as WUF above rather than getting its own - it's the active Jagtech
-// node family's pool infrastructure after dropping the leading "WUF" prefix from its
-// coinbase-extra tag format. Confirmed via the same live evidence cited in
-// poolattr.go's ownPoolTags doc comment: block height 351096 has
-// pool_tag='JagtechE0ARs' in the production tari_explorer Postgres DB, confirmed
-// 2026-09-23. This entry keeps the old WUFJagtech* blocks and the new bare-Jagtech*
-// blocks grouped into the one "Jagtech" series on the pool-share/algo-breakdown
-// charts, since it's a tag-format change for the same node family/operator, not a
-// new pool.
+// DefaultPoolTagMappings groups miner-supplied tags into display series.
+// Keep the four known SupportXTM prefixes distinct from unrelated tags.
 var DefaultPoolTagMappings = []db.PoolTagMapping{
 	{MatchPrefix: "WUF", CanonicalName: "Jagtech"},
 	{MatchPrefix: "Jagtech", CanonicalName: "Jagtech"},
-	{MatchPrefix: "supportxtm-", CanonicalName: "SupportXTM"},
+	{MatchPrefix: "supportxtm-rxm", CanonicalName: "SupportXTM"},
+	{MatchPrefix: "supportxtm-rxt", CanonicalName: "SupportXTM"},
+	{MatchPrefix: "supportxtm-c29", CanonicalName: "SupportXTM"},
+	{MatchPrefix: "supportxtm-sha3x", CanonicalName: "SupportXTM"},
 	{MatchPrefix: "GCPOOL-SOLO", CanonicalName: "SupportXTM"},
 }
 
@@ -117,15 +69,8 @@ func AlgoDistribution(ctx context.Context, database *db.DB, bucketSize, fromHeig
 	return points, AlgoOrder, nil
 }
 
-// PoolOptions builds the full ?pool= choice list for the pool-algo-breakdown view's
-// dropdown: every mappings[i].CanonicalName (the folded, display-ready pool series
-// names - see db.PoolTagMapping / DefaultPoolTagMappings) plus every real pool_tag
-// currently stored in `blocks` that doesn't match any mapping's MatchPrefix (see
-// db.DB.UnmappedPoolTags) - pool operators who haven't (yet) been folded into a
-// canonical mapping, whose raw pool_tag is nonetheless just as valid a literal ?pool=
-// value per db.AlgoBucketCountsForPool's doc comment. The combined set is deduped and
-// sorted alphabetically, so the dropdown has a stable order independent of mapping
-// declaration order or database row order.
+// PoolOptions suggests canonical names and recent unmapped tags. Users
+// can still type an older tag directly in the pool filter.
 func PoolOptions(ctx context.Context, database *db.DB, mappings []db.PoolTagMapping) ([]string, error) {
 	unmapped, err := database.UnmappedPoolTags(ctx, mappings)
 	if err != nil {
@@ -172,21 +117,28 @@ func PoolShare(ctx context.Context, database *db.DB, bucketSize, fromHeight, toH
 
 	pointsByBucket := map[uint64]map[string]float64{}
 	var bucketOrder []uint64
-	totals := map[string]int64{}
+	totals := map[string]uint64{}
 	for _, r := range rows {
 		if _, ok := pointsByBucket[r.BucketStart]; !ok {
 			pointsByBucket[r.BucketStart] = map[string]float64{}
 			bucketOrder = append(bucketOrder, r.BucketStart)
 		}
 		pointsByBucket[r.BucketStart][r.PoolTag] += float64(r.Count)
-		totals[r.PoolTag] += r.Count
+		totals[r.PoolTag] += uint64(r.Count)
 	}
 
 	seriesOrder := poolSeriesOrder(totals)
 
 	points := make([]chartrender.Point, len(bucketOrder))
 	for i, bucket := range bucketOrder {
-		points[i] = chartrender.Point{X: float64(bucket), Series: pointsByBucket[bucket]}
+		values := pointsByBucket[bucket]
+		// No rows for one pool in an indexed bucket means its count is zero.
+		for _, pool := range seriesOrder {
+			if _, ok := values[pool]; !ok {
+				values[pool] = 0
+			}
+		}
+		points[i] = chartrender.Point{X: float64(bucket), Series: values}
 	}
 	return points, seriesOrder, nil
 }
@@ -194,7 +146,7 @@ func PoolShare(ctx context.Context, database *db.DB, bucketSize, fromHeight, toH
 // poolSeriesOrder orders pool keys by descending total block count, with the "unknown"
 // and "other" catch-all keys always sorted last (in that order) regardless of their
 // totals - see PoolShare's doc comment for why.
-func poolSeriesOrder(totals map[string]int64) []string {
+func poolSeriesOrder(totals map[string]uint64) []string {
 	var real []string
 	for key := range totals {
 		if key == "unknown" || key == "other" {
@@ -221,54 +173,23 @@ func poolSeriesOrder(totals map[string]int64) []string {
 	return out
 }
 
-// BlockTime loads db.BlockTimeDeltaBuckets for [fromHeight, toHeight] and reshapes it
-// into chartrender.Points (one per bucket, single "block time (s)" series holding the
-// bucket's median inter-block time) for chartrender.LineChart, plus the accompanying
-// db.BlockTimeSummaryRow (mean/median/stddev/max/sample count) for the plain-HTML
-// stat-card panel. Buckets with zero usable samples (MedianSeconds == nil, e.g. every
-// block in that bucket had a missing predecessor) are included as a zero-value point
-// rather than dropped, so the chart's X axis still spans the full requested range.
-const blockTimeSeriesName = "block time (s)"
+const BlockTimeSeriesName = "Median block time (s)"
 
-func BlockTime(ctx context.Context, database *db.DB, bucketSize, fromHeight, toHeight uint64) ([]chartrender.Point, db.BlockTimeSummaryRow, error) {
-	rows, err := database.BlockTimeDeltaBuckets(ctx, bucketSize, fromHeight, toHeight)
-	if err != nil {
-		return nil, db.BlockTimeSummaryRow{}, fmt.Errorf("analysis: block time: %w", err)
-	}
-	summary, err := database.BlockTimeSummary(ctx, fromHeight, toHeight)
-	if err != nil {
-		return nil, db.BlockTimeSummaryRow{}, fmt.Errorf("analysis: block time: %w", err)
-	}
-
+// BlockTimePoints derives the chart directly from the rows shown in the table.
+// An indexed bucket without a predecessor has no defined median.
+func BlockTimePoints(rows []db.BlockTimeBucketRow) []chartrender.Point {
 	points := make([]chartrender.Point, len(rows))
 	for i, r := range rows {
-		var v float64
+		points[i].X = float64(r.BucketStart)
 		if r.MedianSeconds != nil {
-			v = *r.MedianSeconds
+			points[i].Series = map[string]float64{BlockTimeSeriesName: *r.MedianSeconds}
 		}
-		points[i] = chartrender.Point{X: float64(r.BucketStart), Series: map[string]float64{blockTimeSeriesName: v}}
 	}
-	return points, summary, nil
+	return points
 }
 
-// Difficulty loads db.DifficultyBucketAvg for [fromHeight, toHeight] and reshapes it
-// into chartrender.Points (one per bucket, one Series entry per pow-algo) ready for
-// chartrender.LineChart, plus the series order/name list to pass alongside it - the
-// same 4-series RXM/RXT/C29/SHA3X shape as AlgoDistribution, reusing AlgoOrder as the
-// returned order rather than a separate constant. See db.DifficultyBucketRow's doc
-// comment for why per-algo (not blended) is the correct shape, and for why this is a
-// difficulty chart rather than a literal hashrate chart.
-//
-// A bucket row's RXM/RXT/C29/SHA3X field is nil when that algo had zero blocks in that
-// bucket (see db.DifficultyBucketRow); such a field is omitted entirely from the
-// Point's Series map below rather than inserted as 0.0, so "no data" is never
-// misrepresented as "the average difficulty is exactly zero" (never a valid real
-// value). Note this omission only prevents the correctness bug at this layer: today,
-// chartrender.LineChart has no gap/NaN-skip rendering, so seriesValues' "missing key
-// treated as 0" fallback (see internal/chartrender's doc comment) still means a
-// zero-block bucket renders as a visible dip to 0 on that algo's line rather than a
-// true gap. Teaching chartrender to render a gap instead of a 0 for a missing series
-// value is a real, separate enhancement, out of scope for this fix.
+// Difficulty omits unavailable averages. A missing key must remain a gap in
+// the corresponding panel and render as n/a in its HTML table.
 func Difficulty(ctx context.Context, database *db.DB, bucketSize, fromHeight, toHeight uint64) ([]chartrender.Point, []string, error) {
 	rows, err := database.DifficultyBucketAvg(ctx, bucketSize, fromHeight, toHeight)
 	if err != nil {
@@ -325,14 +246,20 @@ func PoolAlgoBreakdown(ctx context.Context, database *db.DB, bucketSize, fromHei
 	return points, AlgoOrder, nil
 }
 
-// RewardsByAlgo loads db.RewardBucketCountsByAlgo for [fromHeight, toHeight] and
-// reshapes it into chartrender.Points (one per bucket, one Series entry per pow-algo)
-// ready for chartrender.StackedAreaChart, plus the series order/name list to pass
-// alongside it - the same 4-series RXM/RXT/C29/SHA3X shape as AlgoDistribution, but
-// each bucket's per-algo value is the SUM of reward_micro_minotari for that algo's
-// blocks in the bucket rather than a block count. Values are raw MicroMinotari
-// (uint64, see migrations/0008_reward_micro_minotari.up.sql) - display-layer XTM
-// conversion happens in internal/server via formatMicroMinotari, not here.
+// rewardPoint retains exact micro-minotari for tables. When even one reward
+// is unknown, its series total cannot be inferred from the known subtotal.
+func rewardPoint(height uint64, amounts map[string]uint64, unknown map[string]int64) chartrender.Point {
+	values := make(map[string]float64, len(amounts))
+	for name, amount := range amounts {
+		if unknown[name] > 0 {
+			delete(amounts, name)
+			continue
+		}
+		values[name] = float64(amount)
+	}
+	return chartrender.Point{X: float64(height), Series: values, Exact: amounts}
+}
+
 func RewardsByAlgo(ctx context.Context, database *db.DB, bucketSize, fromHeight, toHeight uint64) ([]chartrender.Point, []string, error) {
 	rows, err := database.RewardBucketCountsByAlgo(ctx, bucketSize, fromHeight, toHeight)
 	if err != nil {
@@ -340,49 +267,42 @@ func RewardsByAlgo(ctx context.Context, database *db.DB, bucketSize, fromHeight,
 	}
 	points := make([]chartrender.Point, len(rows))
 	for i, r := range rows {
-		points[i] = chartrender.Point{
-			X: float64(r.BucketStart),
-			Series: map[string]float64{
-				"RXM":   float64(r.RXM),
-				"RXT":   float64(r.RXT),
-				"C29":   float64(r.C29),
-				"SHA3X": float64(r.SHA3X),
-			},
-		}
+		points[i] = rewardPoint(r.BucketStart,
+			map[string]uint64{"RXM": r.RXM, "RXT": r.RXT, "C29": r.C29, "SHA3X": r.SHA3X},
+			map[string]int64{"RXM": r.RXMUnknown, "RXT": r.RXTUnknown, "C29": r.C29Unknown, "SHA3X": r.SHA3XUnknown})
 	}
 	return points, AlgoOrder, nil
 }
 
-// RewardsByPool loads db.RewardBucketCountsByPool for [fromHeight, toHeight] (capped to
-// topN distinct mapped pool tags, ranked by block count exactly like PoolShare - see
-// db.RewardBucketCountsByPool) and reshapes its "long" row format into
-// chartrender.Points plus a deterministic series order, mirroring PoolShare's own
-// reshaping/ordering logic exactly (see that function's doc comment) but summing
-// reward_micro_minotari instead of counting blocks. mappings folds known tag families
-// the same way PoolShare does; pass nil to disable folding entirely.
 func RewardsByPool(ctx context.Context, database *db.DB, bucketSize, fromHeight, toHeight uint64, topN int, mappings []db.PoolTagMapping) ([]chartrender.Point, []string, error) {
 	rows, err := database.RewardBucketCountsByPool(ctx, bucketSize, fromHeight, toHeight, topN, mappings)
 	if err != nil {
 		return nil, nil, fmt.Errorf("analysis: rewards by pool: %w", err)
 	}
-
-	pointsByBucket := map[uint64]map[string]float64{}
-	var bucketOrder []uint64
-	totals := map[string]int64{}
+	amounts := map[uint64]map[string]uint64{}
+	unknown := map[uint64]map[string]int64{}
+	totals := map[string]uint64{}
+	var buckets []uint64
 	for _, r := range rows {
-		if _, ok := pointsByBucket[r.BucketStart]; !ok {
-			pointsByBucket[r.BucketStart] = map[string]float64{}
-			bucketOrder = append(bucketOrder, r.BucketStart)
+		h := r.BucketStart
+		if amounts[h] == nil {
+			amounts[h] = map[string]uint64{}
+			unknown[h] = map[string]int64{}
+			buckets = append(buckets, h)
 		}
-		pointsByBucket[r.BucketStart][r.PoolTag] += float64(r.Reward)
-		totals[r.PoolTag] += int64(r.Reward)
+		amounts[h][r.PoolTag] = r.Reward
+		unknown[h][r.PoolTag] = r.Unknown
+		totals[r.PoolTag] += r.Reward
 	}
-
-	seriesOrder := poolSeriesOrder(totals)
-
-	points := make([]chartrender.Point, len(bucketOrder))
-	for i, bucket := range bucketOrder {
-		points[i] = chartrender.Point{X: float64(bucket), Series: pointsByBucket[bucket]}
+	names := poolSeriesOrder(totals)
+	points := make([]chartrender.Point, len(buckets))
+	for i, h := range buckets {
+		for _, name := range names {
+			if _, ok := amounts[h][name]; !ok {
+				amounts[h][name] = 0
+			}
+		}
+		points[i] = rewardPoint(h, amounts[h], unknown[h])
 	}
-	return points, seriesOrder, nil
+	return points, names, nil
 }

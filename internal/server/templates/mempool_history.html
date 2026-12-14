@@ -1,6 +1,31 @@
+{{define "title"}}Mempool history · Tari explorer{{end}}
 {{define "content"}}
-<h2>Mempool History</h2>
-<nav><a href="/mempool">&laquo; Mempool</a></nav>
-<p style="color:#888;">Unconfirmed transaction count and total unconfirmed weight over time, from periodic mempool_snapshots polls (see internal/mempoolpoller). Optionally bound the range with ?from=&to= (RFC3339 or unix timestamp).</p>
-<img src="{{.ImgSrc}}" alt="Mempool history chart" style="max-width:100%;">
+<h2>Mempool history</h2>
+<nav><a href="/mempool">Live mempool</a> · <a href="/mempool/history">Latest 15 minutes</a></nav>
+<p>Enter RFC3339 timestamps, including the time zone. Choose up to 24 hours and 1,000 snapshots.</p>
+<form class="search-form" method="get">
+    <label>From <input required name="from" size="30" value="{{.From}}"></label>
+    <label>To <input required name="to" size="30" value="{{.To}}"></label>
+    <button type="submit">Update</button>
+</form>
+{{if .Rows}}
+<p>Each panel has its own scale. Lines connect observations. Changes between polls may be missing.</p>
+<p><a href="#values">Skip to values</a> · Scroll horizontally to see the full chart on small screens.</p>
+<div style="overflow:auto" tabindex="0" role="region" aria-label="Mempool chart">
+  <img src="{{.ImgSrc}}" alt="Unconfirmed transaction count, weight and reorg transaction count over time. Exact observations are in the table below." style="display:block;width:100%;max-width:1168px;min-width:880px">
+</div>
+<div id="values" style="overflow:auto;max-height:32rem" tabindex="0" role="region" aria-label="Mempool snapshots">
+<table>
+    <caption>{{len .Rows}} snapshots in chronological order</caption>
+    <thead><tr><th scope="col">Timestamp (UTC)</th><th scope="col">Unconfirmed transactions</th><th scope="col">Unconfirmed weight</th><th scope="col">Reorg transactions</th></tr></thead>
+    <tbody>
+    {{range .Rows}}
+    <tr><th scope="row">{{.SnapshotTime.UTC.Format "2006-01-02 15:04:05.999999"}}</th><td>{{.UnconfirmedTxs}}</td><td>{{.UnconfirmedWeight}}</td><td>{{.ReorgTxs}}</td></tr>
+    {{end}}
+    </tbody>
+</table>
+</div>
+{{else}}
+<p role="status">No snapshots were recorded during this interval.</p>
+{{end}}
 {{end}}

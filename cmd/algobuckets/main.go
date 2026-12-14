@@ -19,7 +19,7 @@ import (
 )
 
 func main() {
-	postgresDSN := flag.String("postgres-dsn", config.PostgresDSN(), "Postgres connection string (env: TARI_EXPLORER_POSTGRES_DSN)")
+	postgresDSN := config.PostgresDSNFlag(flag.CommandLine)
 	bucketSize := flag.Uint64("bucket-size", 1000, "Number of consecutive block heights per bucket")
 	from := flag.Uint64("from", 0, "Starting height (inclusive)")
 	to := flag.Uint64("to", 0, "Ending height (inclusive). 0 (default) means \"max indexed height\"")

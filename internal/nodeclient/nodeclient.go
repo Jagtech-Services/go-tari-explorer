@@ -21,27 +21,35 @@ package nodeclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/Jagtech-Services/go-tari-grpc-lib/v3/tari_generated"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 )
 
-// Client talks to one or more Tari base-node GRPC endpoints, retrying against the next
-// configured host on error. It does not do any active health checking beyond
-// "did the last call to this host fail" - on failure it simply advances to the next host
-// in the list for the *next* attempt, wrapping around. This is deliberately simple:
-// good enough for a small, operator-controlled list of redundant hosts, not a general
-// load balancer.
+// Client owns per-host connections. Independent live calls retry transport errors.
+// Canonical writes use Candidates and pin all reads for a range to one peer.
 type Client struct {
-	mu      sync.Mutex
-	hosts   []string
-	conns   []*grpc.ClientConn // lazily dialed, index-aligned with hosts
-	current int                // index into hosts/conns to try first on the next call
-	opts    []grpc.DialOption  // extra dial options applied to every dial, appended after the default transport credentials
+	// Configure these before starting any goroutines. Network is the numeric
+	// Tari network byte (MainNet is zero). Test-only sync exemptions require
+	// both explicit opt-in and a verified LocalNet version response.
+	ExpectedNetwork       *uint32
+	AllowUnsyncedLocalNet bool
+	borrowed              bool
+	genesis               string
+	genesisSource         func(context.Context) (string, error)
+	live                  []liveCheck
+	mu                    sync.Mutex
+	hosts                 []string
+	conns                 []*grpc.ClientConn // lazily dialed, index-aligned with hosts
+	current               int                // index into hosts/conns to try first on the next call
+	opts                  []grpc.DialOption  // extra dial options applied to every dial, appended after the default transport credentials
 }
 
 // New constructs a Client for the given list of "host:port" base-node GRPC targets.
@@ -68,6 +76,9 @@ func New(hosts []string, opts ...grpc.DialOption) (*Client, error) {
 // Close tears down every dialed connection. Safe to call even if some hosts were never
 // dialed.
 func (c *Client) Close() error {
+	if c.borrowed {
+		return nil
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var firstErr error
@@ -120,9 +131,16 @@ func (c *Client) startIndex() int {
 // prefer it first. On total failure, the returned error wraps every per-host error seen.
 func withFailover[T any](c *Client, ctx context.Context, fn func(ctx context.Context, client tari_generated.BaseNodeClient) (T, error)) (T, error) {
 	var zero T
+	ctx, cancel := context.WithTimeout(ctx, totalTimeout)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
 	start := c.startIndex()
 	var errs []error
 	for attempt := 0; attempt < len(c.hosts); attempt++ {
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		idx := (start + attempt) % len(c.hosts)
 		conn, err := c.connAt(idx)
 		if err != nil {
@@ -130,7 +148,18 @@ func withFailover[T any](c *Client, ctx context.Context, fn func(ctx context.Con
 			c.nextIndex(idx)
 			continue
 		}
-		result, err := fn(ctx, tari_generated.NewBaseNodeClient(conn))
+		// Reserve time for other hosts even when a caller provides a tighter budget.
+		budget := min(attemptTimeout, time.Until(deadline)/time.Duration(len(c.hosts)-attempt))
+		attemptCtx, stop := context.WithTimeout(ctx, budget)
+		var result T
+		err = c.checkLive(attemptCtx, idx, conn)
+		if err == nil {
+			result, err = fn(attemptCtx, tari_generated.NewBaseNodeClient(conn))
+		}
+		if cause := attemptCtx.Err(); cause != nil {
+			err = errors.Join(cause, err)
+		}
+		stop()
 		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", c.hosts[idx], err))
 			c.nextIndex(idx)
@@ -141,19 +170,13 @@ func withFailover[T any](c *Client, ctx context.Context, fn func(ctx context.Con
 		c.mu.Unlock()
 		return result, nil
 	}
-	return zero, fmt.Errorf("nodeclient: all %d host(s) failed: %w", len(c.hosts), joinErrs(errs))
+	return zero, fmt.Errorf("nodeclient: all %d host(s) failed: %w", len(c.hosts), errors.Join(errs...))
 }
 
-func joinErrs(errs []error) error {
-	if len(errs) == 0 {
-		return nil
-	}
-	msg := errs[0].Error()
-	for _, e := range errs[1:] {
-		msg += "; " + e.Error()
-	}
-	return fmt.Errorf("%s", msg)
-}
+const (
+	attemptTimeout = 2 * time.Second
+	totalTimeout   = 5 * time.Second
+)
 
 // GetTipInfo wraps the GetTipInfo GRPC call with failover across configured hosts.
 func (c *Client) GetTipInfo(ctx context.Context) (*tari_generated.TipInfoResponse, error) {
@@ -162,25 +185,11 @@ func (c *Client) GetTipInfo(ctx context.Context) (*tari_generated.TipInfoRespons
 	})
 }
 
-// GetBlockByHeight retrieves blocks for the given heights, handling the streaming
-// response and returning them as a slice, with failover across configured hosts.
+// GetBlockByHeight verifies the exact requested set and returns it in ascending
+// order. A short clean EOF is a failed attempt, just like a stream error.
 func (c *Client) GetBlockByHeight(ctx context.Context, heights []uint64) ([]*tari_generated.Block, error) {
 	return withFailover(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.Block, error) {
-		stream, err := client.GetBlocks(ctx, &tari_generated.GetBlocksRequest{Heights: heights}, grpc.MaxCallRecvMsgSize(16*1024*1024))
-		if err != nil {
-			return nil, err
-		}
-		resp := make([]*tari_generated.Block, 0, len(heights))
-		for {
-			blockResp, err := stream.Recv()
-			if err != nil {
-				if err == io.EOF {
-					return resp, nil
-				}
-				return nil, err
-			}
-			resp = append(resp, blockResp.GetBlock())
-		}
+		return blocks(ctx, client, heights)
 	})
 }
 
@@ -195,21 +204,7 @@ func (c *Client) GetBlockByHeight(ctx context.Context, heights []uint64) ([]*tar
 // than assume positional alignment with the requested range.
 func (c *Client) GetNetworkDifficulty(ctx context.Context, fromHeight, toHeight uint64) ([]*tari_generated.NetworkDifficultyResponse, error) {
 	return withFailover(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.NetworkDifficultyResponse, error) {
-		stream, err := client.GetNetworkDifficulty(ctx, &tari_generated.HeightRequest{StartHeight: fromHeight, EndHeight: toHeight})
-		if err != nil {
-			return nil, err
-		}
-		var out []*tari_generated.NetworkDifficultyResponse
-		for {
-			resp, err := stream.Recv()
-			if err != nil {
-				if err == io.EOF {
-					return out, nil
-				}
-				return nil, err
-			}
-			out = append(out, resp)
-		}
+		return networkDifficulty(ctx, client, fromHeight, toHeight)
 	})
 }
 
@@ -299,15 +294,14 @@ func (c *Client) TransactionState(ctx context.Context, excessSig *tari_generated
 	})
 }
 
-// GetMempoolTransactions drains the base node's live GetMempoolTransactions stream and
-// returns every currently-pending transaction as a slice, with failover across
-// configured hosts. GetMempoolTransactionsRequest carries no cursor/limit/offset
-// fields - there is no pagination on this RPC (a known Tari protocol limitation) - so
-// the entire current mempool is always returned in one call; a caller polling this on
-// an interval should be mindful that a very large mempool means a correspondingly large
-// response every tick. This is always a live call, like SearchKernels/SearchUtxos
-// above: nothing about mempool contents is persisted or answerable from this repo's
-// Postgres index.
+const (
+	maxPendingTransactions = 1000
+	maxPendingBytes        = 16 << 20
+)
+
+// GetMempoolTransactions returns a complete live snapshot or an error. There
+// is no RPC pagination. Bound the number and encoded size of transactions per
+// attempt and never present a partial stream as the full pending set.
 func (c *Client) GetMempoolTransactions(ctx context.Context) ([]*tari_generated.Transaction, error) {
 	return withFailover(c, ctx, func(ctx context.Context, client tari_generated.BaseNodeClient) ([]*tari_generated.Transaction, error) {
 		stream, err := client.GetMempoolTransactions(ctx, &tari_generated.GetMempoolTransactionsRequest{})
@@ -315,6 +309,7 @@ func (c *Client) GetMempoolTransactions(ctx context.Context) ([]*tari_generated.
 			return nil, err
 		}
 		var out []*tari_generated.Transaction
+		remaining := maxPendingBytes
 		for {
 			resp, err := stream.Recv()
 			if err != nil {
@@ -323,7 +318,15 @@ func (c *Client) GetMempoolTransactions(ctx context.Context) ([]*tari_generated.
 				}
 				return nil, err
 			}
-			out = append(out, resp.GetTransaction())
+			tx := resp.GetTransaction()
+			if tx == nil {
+				return nil, errors.New("nodeclient: missing pending transaction")
+			}
+			remaining -= proto.Size(tx)
+			if len(out) >= maxPendingTransactions || remaining < 0 {
+				return nil, errors.New("nodeclient: mempool exceeds display limit")
+			}
+			out = append(out, tx)
 		}
 	})
 }
