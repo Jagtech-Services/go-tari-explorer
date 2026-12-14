@@ -120,15 +120,30 @@ func (d *DB) ApplyRepairs(ctx context.Context, expected ChainState, field string
 		// field has passed the closed allowlist above.
 		batch.Queue("UPDATE blocks SET "+field+"=$3 WHERE height=$1 AND hash=$2", b.Height, b.Hash, value)
 	}
-	err := pgx.BeginFunc(ctx, d.Pool, func(tx pgx.Tx) error {
-		state, err := lockChain(ctx, tx, expected)
+	// A preview checks the checkpoint and all current values in one MVCC
+	// snapshot. No row or publication locks are necessary until applying.
+	opts := pgx.TxOptions{}
+	if dryRun {
+		opts = pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	}
+	err := pgx.BeginTxFunc(ctx, d.Pool, opts, func(tx pgx.Tx) error {
+		var state ChainState
+		var err error
+		if dryRun {
+			state, err = readChain(ctx, tx)
+			if err == nil && !state.SameCheckpoint(expected) {
+				return ErrStaleChain
+			}
+		} else {
+			state, err = lockChain(ctx, tx, expected)
+		}
 		if err != nil {
 			return err
 		}
 		if !state.Initialized || state.Quarantined || state.Start > from || state.Height < to {
 			return ErrStaleChain
 		}
-		current, err := repairTargets(ctx, tx, from, to, field == "pool_tag", true)
+		current, err := repairTargets(ctx, tx, from, to, field == "pool_tag", !dryRun)
 		if err != nil {
 			return err
 		}

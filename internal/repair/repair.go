@@ -24,6 +24,8 @@ const (
 	PoolTag  Field = "pool_tag"
 )
 
+const bodyPageSize = 20
+
 type source interface {
 	ListHeaders(context.Context, uint64, uint64) ([]*tg.BlockHeaderResponse, error)
 	GetVerifiedRange(context.Context, uint64, uint64) ([]nodeclient.VerifiedBlock, error)
@@ -149,6 +151,26 @@ func display(field Field, b db.RepairTarget) string {
 // none of it. Historical targets require the additional bracketed read
 // because GetNetworkDifficulty does not return a hash.
 func observe(ctx context.Context, peer source, field Field, targets []db.RepairTarget) error {
+	if len(targets) == 0 {
+		return errors.New("missing repair targets")
+	}
+	if field != Adjusted {
+		return observePage(ctx, peer, field, targets, "")
+	}
+	// A large atomic SQL batch does not require all its block bodies in
+	// memory together. Pin all pages to one source, including both sides
+	// of each join. On any failure runBatch discards the entire attempt.
+	parent := ""
+	for page := range slices.Chunk(targets, bodyPageSize) {
+		if err := observePage(ctx, peer, field, page, parent); err != nil {
+			return err
+		}
+		parent = page[len(page)-1].Hash
+	}
+	return nil
+}
+
+func observePage(ctx context.Context, peer source, field Field, targets []db.RepairTarget, parent string) error {
 	from, to := targets[0].Height, targets[len(targets)-1].Height
 	var headers []*tg.BlockHeaderResponse
 	var verified []nodeclient.VerifiedBlock
@@ -176,6 +198,9 @@ func observe(ctx context.Context, peer source, field Field, targets []db.RepairT
 		if h == nil || h.Height != target.Height || len(h.Hash) != 32 || hex.EncodeToString(h.Hash) != target.Hash ||
 			h.Timestamp != target.Timestamp || h.Pow == nil || h.Pow.PowAlgo != target.Algo || poolattr.AlgoFromRaw(target.Algo) == poolattr.PowAlgoUnknown {
 			return fmt.Errorf("header mismatch at height %d", target.Height)
+		}
+		if i == 0 && parent != "" && hex.EncodeToString(h.PrevHash) != parent {
+			return fmt.Errorf("disconnected repair page at height %d", h.Height)
 		}
 		switch field {
 		case Reward:

@@ -98,6 +98,14 @@ func TestRepairCommandsOverGRPC(t *testing.T) {
 		if f != PoolTag {
 			args = append(args, hosts, "-allow-unsynced-localnet")
 		}
+		if f == Adjusted {
+			for _, timeout := range []string{"0s", "-1s", "31s"} {
+				if err := run(ctx, f, append(args, "-dry-run", "-archive-timeout="+timeout)); err == nil {
+					t.Fatalf("accepted archive timeout %s", timeout)
+				}
+			}
+			args = append(args, "-archive-timeout=20s")
+		}
 		rev := state(t, d).Revision
 		if err := run(ctx, f, append(args, "-dry-run")); err != nil {
 			t.Fatal(err)

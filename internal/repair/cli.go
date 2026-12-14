@@ -35,8 +35,12 @@ func run(ctx context.Context, field Field, args []string) error {
 	var hosts string
 	var local bool
 	size := uint64(1000)
+	archiveTimeout := nodeclient.DefaultArchiveTimeout
+	if field == Adjusted {
+		flags.DurationVar(&archiveTimeout, "archive-timeout", archiveTimeout, "Deadline per verified body page from a pinned node (maximum 30s)")
+	}
 	if field != PoolTag {
-		size = 20
+		size = bodyPageSize
 		flags.StringVar(&hosts, "base-node-grpc-hosts", strings.Join(config.NodeGRPCHosts(), ","), "Comma-separated base-node gRPC host:port targets")
 		flags.BoolVar(&local, "allow-unsynced-localnet", false, "Allow a peerless LocalNet fixture (network 16 only)")
 	}
@@ -49,6 +53,9 @@ func run(ctx context.Context, field Field, args []string) error {
 	}
 	if flags.NArg() != 0 || size == 0 || size > 1000 {
 		return fmt.Errorf("expected named flags and a batch size of 1–1000")
+	}
+	if archiveTimeout <= 0 || archiveTimeout > nodeclient.MaxArchiveTimeout {
+		return fmt.Errorf("archive timeout must be positive and at most %s", nodeclient.MaxArchiveTimeout)
 	}
 	d, err := db.Connect(ctx, *dsn)
 	if err != nil {
@@ -83,6 +90,7 @@ func run(ctx context.Context, field Field, args []string) error {
 		}
 		defer client.Close()
 		client.AllowUnsyncedLocalNet = local
+		client.ArchiveTimeout = archiveTimeout
 	}
 	var scanned, changed uint64
 	for lo := start; lo <= end; {

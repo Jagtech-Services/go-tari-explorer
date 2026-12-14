@@ -298,3 +298,62 @@ func TestMismatchedStoredHashAndWriteCount(t *testing.T) {
 		t.Fatal("failed update committed a partial batch")
 	}
 }
+
+// A preview is used on snapshots and read-only replicas. It must validate the
+// same evidence without blocking the publisher or asking for row write locks.
+func TestPreviewOnReadOnlyDatabase(t *testing.T) {
+	d := openDB(t)
+	ctx := t.Context()
+	cfg := d.Pool.Config()
+	cfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = "150ms"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	ro := &db.DB{Pool: pool}
+	original := state(t, d)
+	before, err := ro.RepairTargets(ctx, 1, 2, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := fixture{rows: []nodeclient.VerifiedBlock{sample(1), sample(2)}}
+	// Model a writer holding the publication lock. A snapshot reader can
+	// still compare all the previously committed rows.
+	tx, err := d.Pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(context.Background())
+	if _, err = tx.Exec(ctx, "LOCK TABLE chain_state IN SHARE ROW EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []Field{Reward, Adjusted, Achieved, PoolTag} {
+		scanned, n, err := runBatch(ctx, ro, original, []source{peer}, field, 1, 2, true)
+		if err != nil || scanned != 2 || n != 2 {
+			t.Errorf("%s preview scanned=%d changed=%d err=%v", field, scanned, n, err)
+		}
+	}
+	if err := tx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runBatch(ctx, ro, original, []source{peer}, PoolTag, 1, 2, false); err == nil {
+		t.Fatal("read-only connection applied a repair")
+	}
+	after, err := d.RepairTargets(ctx, 1, 2, true)
+	if err != nil || !reflect.DeepEqual(after, before) || !original.SameCheckpoint(state(t, d)) {
+		t.Fatal("preview changed database")
+	}
+	stale := original
+	stale.Revision++
+	if _, err := ro.ApplyRepairs(ctx, stale, string(PoolTag), before, before, true); !errors.Is(err, db.ErrStaleChain) {
+		t.Fatalf("stale preview: %v", err)
+	}
+	if _, err := d.Pool.Exec(ctx, "UPDATE blocks SET pool_tag='changed' WHERE height=2"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ro.ApplyRepairs(ctx, original, string(PoolTag), before, before, true); !errors.Is(err, db.ErrStaleChain) {
+		t.Fatalf("changed rows: %v", err)
+	}
+}
