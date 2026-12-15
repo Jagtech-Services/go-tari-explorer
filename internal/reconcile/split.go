@@ -34,7 +34,7 @@ func (r *archiveRead) fetch(ctx context.Context, lo, hi uint64, depth int) ([]no
 	allTimeouts := true
 	rows, err := retryArchive(ctx, &r.rpc, func() ([]nodeclient.VerifiedBlock, error) {
 		part, err := r.peer.GetVerifiedRange(ctx, lo, hi)
-		if err != nil && !transportFailure(err, false) {
+		if err != nil && !nodeclient.IsTransportFailure(err, false) {
 			allTimeouts = false
 		}
 		return part, err
