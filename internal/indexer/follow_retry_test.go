@@ -3,6 +3,7 @@ package indexer
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -199,6 +200,50 @@ func TestFollowRetryRechecksArchivePrefix(t *testing.T) {
 	ix.Node.ArchiveTimeout = shortPage
 	if more, err := ix.Sync(t.Context()); err != nil || more || leader.calls.Load() != 2 || archive.calls.Load() != 2 || state(t, d).Revision != 1 {
 		t.Fatalf("unexpected suffix recovery more=%v error=%v reads=%d,%d", more, err, leader.calls.Load(), archive.calls.Load())
+	}
+	checkChain(t, d, leader, 0)
+}
+
+func TestFollowRetrySkipsUnjoinablePrefix(t *testing.T) {
+	d := openIndexerTestDB(t)
+	leader := publicPeer(t, 0, 9, 90, nil)
+	leader.pruned = 8
+	standby := publicPeer(t, 0, 9, 90, nil)
+	standby.pruned = 7
+	short := publicPeer(t, 0, 5, 50, nil)
+
+	// Neither selected-head peer has height 6. Preserve the coverage error
+	// without attempting a partial read or changing the SQL checkpoint.
+	before := state(t, d)
+	ix := makeIndexer(t, d, leader, standby, short)
+	if _, err := ix.Sync(t.Context()); err == nil || !strings.Contains(err.Error(), "no selected-head peer covers height 6") {
+		t.Fatalf("missing coverage error: %v", err)
+	}
+	if short.calls.Load() != 0 || !before.SameCheckpoint(state(t, d)) {
+		t.Fatal("unusable prefix was read or published")
+	}
+
+	// An archive ending at 6 can join the standby at 7. It is the only
+	// viable prefix and should get the entire remaining retry budget.
+	archive := publicPeer(t, 0, 6, 60, nil)
+	remaining := make(chan time.Duration, 1)
+	archive.onBlocks = func(ctx context.Context, _ uint64) error {
+		if archive.calls.Load() == 1 {
+			return status.Error(codes.DeadlineExceeded, "slow prefix")
+		}
+		deadline, _ := ctx.Deadline()
+		remaining <- time.Until(deadline)
+		return nil
+	}
+	ix = makeIndexer(t, d, leader, standby, archive, short)
+	if more, err := ix.Sync(t.Context()); err != nil || more {
+		t.Fatalf("sync more=%v err=%v", more, err)
+	}
+	if archive.calls.Load() != 2 || short.calls.Load() != 0 || leader.calls.Load() != 0 || standby.calls.Load() != 1 {
+		t.Fatalf("unexpected body reads archive=%d short=%d leader=%d standby=%d", archive.calls.Load(), short.calls.Load(), leader.calls.Load(), standby.calls.Load())
+	}
+	if got := <-remaining; got < DefaultFollowRetryTimeout*3/4 {
+		t.Fatalf("unusable archive reduced the retry budget to %v", got)
 	}
 	checkChain(t, d, leader, 0)
 }

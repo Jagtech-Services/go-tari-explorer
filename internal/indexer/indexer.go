@@ -430,6 +430,15 @@ func (ix *Indexer) publish(ctx context.Context, s db.ChainState, peers []*nodecl
 	}
 	var errs []error
 	head := peers[0].Tip.Metadata
+	// After a partial archive read, at least one selected-head peer must
+	// retain the next body. Exclude gaps before sharing the retry time.
+	suffixFloor := head.PrunedHeight
+	for _, peer := range peers[1:] {
+		m := peer.Tip.Metadata
+		if bytes.Equal(m.BestBlockHash, head.BestBlockHash) {
+			suffixFloor = min(suffixFloor, m.PrunedHeight)
+		}
+	}
 	sources := make([]*nodeclient.Candidate, 0, len(peers))
 	for _, peer := range peers {
 		m := peer.Tip.Metadata
@@ -440,6 +449,10 @@ func (ix *Indexer) publish(ctx context.Context, s db.ChainState, peers []*nodecl
 		}
 		if m.PrunedHeight > first {
 			errs = append(errs, fmt.Errorf("indexer: height %d below peer archive floor %d", first, m.PrunedHeight))
+			continue
+		}
+		if m.BestBlockHeight < last && m.BestBlockHeight+1 < suffixFloor {
+			errs = append(errs, fmt.Errorf("indexer: no selected-head peer covers height %d", m.BestBlockHeight+1))
 			continue
 		}
 		sources = append(sources, peer)
@@ -474,9 +487,6 @@ func (ix *Indexer) readRange(ctx context.Context, peer *nodeclient.Candidate, pe
 	var suffix []*nodeclient.Candidate
 	if archiveEnd < last {
 		suffix = suffixSources(peers, archiveEnd+1)
-		if len(suffix) == 0 {
-			return nil, fmt.Errorf("indexer: no selected-head peer covers height %d", archiveEnd+1)
-		}
 	}
 	spec := publicGenesis(peer.GenesisHash)
 	prev, err := boundaries.predecessor(ctx, peer, first, spec)
