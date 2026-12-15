@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	BatchSize            = 20
-	DefaultMaxReorgDepth = 100
-	MaxReorgDepthLimit   = 1000
+	BatchSize                 = 20
+	DefaultMaxReorgDepth      = 100
+	MaxReorgDepthLimit        = 1000
+	DefaultFollowRetryTimeout = 15 * time.Second
 )
 
 // BootstrapHeight only applies when following an empty database. An existing
@@ -39,10 +40,16 @@ type Indexer struct {
 	PageSize uint64
 	// Prefetch overlaps two disjoint pages only while appending from one archive.
 	Prefetch bool
+	// FollowRetryTimeout caps one extra sync attempt after a verified page
+	// times out and ordinary peer failover is exhausted. Zero disables it.
+	FollowRetryTimeout time.Duration
 }
 
 func New(node *nodeclient.Client, database *db.DB) *Indexer {
-	return &Indexer{Node: node, DB: database, MaxReorgDepth: DefaultMaxReorgDepth, PageSize: BatchSize}
+	return &Indexer{
+		Node: node, DB: database, MaxReorgDepth: DefaultMaxReorgDepth,
+		PageSize: BatchSize, FollowRetryTimeout: DefaultFollowRetryTimeout,
+	}
 }
 
 func (ix *Indexer) peers(ctx context.Context, s db.ChainState) ([]*nodeclient.Candidate, error) {
@@ -170,7 +177,7 @@ func (ix *Indexer) backfill(ctx context.Context, from, to uint64, tip bool) erro
 		end := s.Start
 		for end > from {
 			first := end - min(end-from, ix.PageSize)
-			if err := ix.publish(ctx, s, peers, first, end-1, nil, nil); err != nil {
+			if err := ix.publish(ctx, s, peers, first, end-1, nil, readPlan{}); err != nil {
 				return err
 			}
 			end = first
@@ -200,7 +207,7 @@ func (ix *Indexer) backfill(ctx context.Context, from, to uint64, tip bool) erro
 			ahead.close()
 		}
 		last := min(to, from+ix.PageSize-1)
-		if err := ix.publish(ctx, s, peers, from, last, nil, reader); err != nil {
+		if err := ix.publish(ctx, s, peers, from, last, nil, readPlan{prefetch: reader}); err != nil {
 			return err
 		}
 		from = last + 1
@@ -239,6 +246,26 @@ func checkWork(s db.ChainState, peer *nodeclient.Candidate) error {
 	return nil
 }
 
+var errPageTimeout = errors.New("indexer: verified page timed out")
+
+// Mark failures before joining different peers' errors. A gRPC deadline can
+// arrive before the local context timer fires. Probes, corroboration and SQL
+// are outside the verified page and must never enable the retry.
+func pageError(err error) error {
+	if nodeclient.IsTransportFailure(err, false) {
+		return fmt.Errorf("%w: %w", errPageTimeout, err)
+	}
+	return err
+}
+
+// ValidateFollowRetryTimeout checks the follow-only budget before migration or RPCs.
+func ValidateFollowRetryTimeout(d time.Duration) error {
+	if d != 0 && (d <= nodeclient.DefaultArchiveTimeout || d > nodeclient.MaxArchiveTimeout) {
+		return fmt.Errorf("indexer: follow retry timeout must be zero or greater than %s and at most %s", nodeclient.DefaultArchiveTimeout, nodeclient.MaxArchiveTimeout)
+	}
+	return nil
+}
+
 // Sync verifies the indexed tip even at equal height and commits one page,
 // or one complete reorg. More is true while the follower should catch up
 // immediately. Each retry starts with a fresh peer and checkpoint observation.
@@ -249,6 +276,31 @@ func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
 	if ix.MaxReorgDepth > MaxReorgDepthLimit {
 		return false, fmt.Errorf("indexer: reorg depth exceeds %d", MaxReorgDepthLimit)
 	}
+	if err := ValidateFollowRetryTimeout(ix.FollowRetryTimeout); err != nil {
+		return false, err
+	}
+	more, err = ix.syncOnce(ctx, 0)
+	if ix.FollowRetryTimeout == 0 || ctx.Err() != nil || !errors.Is(err, errPageTimeout) {
+		return more, err
+	}
+	log.Printf("indexer: verified page exceeded its deadline, rechecking peers and checkpoint with a %s retry budget", ix.FollowRetryTimeout)
+	// If a new fork appears during the retry, a timed-out replacement
+	// must still be able to quarantine the old tip. Bound that write too.
+	holdCtx, cancel := context.WithTimeout(ctx, ix.FollowRetryTimeout+2*time.Second)
+	defer cancel()
+	return ix.syncOnce(holdCtx, ix.FollowRetryTimeout)
+}
+
+func (ix *Indexer) syncOnce(caller context.Context, retry time.Duration) (bool, error) {
+	plan := readPlan{retry: retry > 0}
+	ctx := caller
+	if plan.retry {
+		// Bound the whole retry, even for a multi-page replacement. Preserve
+		// the caller's context for quarantine if this shorter budget runs out.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(caller, retry)
+		defer cancel()
+	}
 	s, err := ix.DB.ChainState(ctx)
 	if err != nil {
 		return false, err
@@ -256,9 +308,16 @@ func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
 	peers, err := ix.peers(ctx, s)
 	if err != nil {
 		if s.Initialized && errors.Is(err, nodeclient.ErrConflictingTips) {
-			return false, ix.hold(ctx, s, err)
+			return false, ix.hold(caller, s, err)
 		}
 		return false, err
+	}
+	if plan.retry {
+		// Only fresh, pinned clients get a larger verified page budget.
+		// They never own the shared connections or extend a caller deadline.
+		for _, candidate := range peers {
+			candidate.ArchiveTimeout = retry
+		}
 	}
 	peer := peers[0]
 	tip := peer.Tip.Metadata
@@ -274,7 +333,7 @@ func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
 	} else {
 		if err := checkWork(s, peer); err != nil {
 			if errors.Is(err, nodeclient.ErrConflictingTips) {
-				return false, ix.hold(ctx, s, err)
+				return false, ix.hold(caller, s, err)
 			}
 			return false, err
 		}
@@ -282,7 +341,7 @@ func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
 			return false, ix.DB.Publish(ctx, s, nil, nil, peer.GenesisHash, hex.EncodeToString(tip.AccumulatedDifficulty))
 		}
 		if best < s.Start {
-			return false, ix.hold(ctx, s, errors.New("indexer: tip below verified coverage"))
+			return false, ix.hold(caller, s, errors.New("indexer: tip below verified coverage"))
 		}
 		overlap := min(best, s.Height)
 		headers, err := sameHeadHeaders(ctx, peers, overlap, overlap)
@@ -308,15 +367,15 @@ func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
 			// Before migration 0013, an incomplete import retained no work.
 			// Greater height alone never authorizes discarding that interval.
 			if s.WorkAnchor().Work == "" {
-				return false, ix.hold(ctx, s, errors.New("indexer: no comparable work for competing branch"))
+				return false, ix.hold(caller, s, errors.New("indexer: no comparable work for competing branch"))
 			}
 			fork, err := ix.forkStart(ctx, s, peers, headers[0].Header)
 			if err != nil {
-				return false, ix.hold(ctx, s, err)
+				return false, ix.hold(caller, s, err)
 			}
 			last := min(best, s.Height+ix.PageSize)
-			if err := ix.publish(ctx, s, peers, fork, last, headers[0].Header, nil); err != nil {
-				return false, ix.hold(ctx, s, err)
+			if err := ix.publish(ctx, s, peers, fork, last, headers[0].Header, plan); err != nil {
+				return false, ix.hold(caller, s, err)
 			}
 			log.Printf("indexer: replaced canonical suffix from=%d old_tip=%d new_tip=%d", fork, s.Height, last)
 			return last < best, nil
@@ -324,7 +383,7 @@ func (ix *Indexer) Sync(ctx context.Context) (more bool, err error) {
 		from = s.Height + 1
 	}
 	last := min(best, from+ix.PageSize-1)
-	if err := ix.publish(ctx, s, peers, from, last, nil, nil); err != nil {
+	if err := ix.publish(ctx, s, peers, from, last, nil, plan); err != nil {
 		return false, err
 	}
 	return last < best, nil
@@ -335,13 +394,32 @@ func (ix *Indexer) hold(ctx context.Context, s db.ChainState, cause error) error
 	if s.Quarantined {
 		return cause
 	}
-	return errors.Join(cause, ix.DB.Quarantine(ctx, s, "Unresolved canonical chain divergence"))
+	if err := ix.DB.Quarantine(ctx, s, "Unresolved canonical chain divergence"); err != nil {
+		// A failed hold is a SQL failure. Never retry it as a slow page.
+		return fmt.Errorf("indexer: quarantine after %v: %w", cause, err)
+	}
+	return cause
+}
+
+// Backfill may prefetch. Only a fresh follow retry shares a single deadline
+// among the remaining eligible sources, including any split archive suffix.
+type readPlan struct {
+	prefetch *archiveReader
+	retry    bool
+}
+
+func (p readPlan) peerContext(ctx context.Context, remaining int) (context.Context, context.CancelFunc) {
+	if !p.retry || remaining <= 1 {
+		return ctx, func() {}
+	}
+	deadline, _ := ctx.Deadline()
+	return context.WithTimeout(ctx, time.Until(deadline)/time.Duration(remaining))
 }
 
 // Prefer peers advertising the selected head. A lagging archive may serve
 // historical bodies only after corroboration by the leader. Every failed
 // attempt discards all its rows. Replacements require a same-head peer.
-func (ix *Indexer) publish(ctx context.Context, s db.ChainState, peers []*nodeclient.Candidate, first, last uint64, replacement *tari_generated.BlockHeader, reader *archiveReader) error {
+func (ix *Indexer) publish(ctx context.Context, s db.ChainState, peers []*nodeclient.Candidate, first, last uint64, replacement *tari_generated.BlockHeader, plan readPlan) error {
 	var truncate *uint64
 	if replacement != nil {
 		truncate = &first
@@ -352,6 +430,16 @@ func (ix *Indexer) publish(ctx context.Context, s db.ChainState, peers []*nodecl
 	}
 	var errs []error
 	head := peers[0].Tip.Metadata
+	// After a partial archive read, at least one selected-head peer must
+	// retain the next body. Exclude gaps before sharing the retry time.
+	suffixFloor := head.PrunedHeight
+	for _, peer := range peers[1:] {
+		m := peer.Tip.Metadata
+		if bytes.Equal(m.BestBlockHash, head.BestBlockHash) {
+			suffixFloor = min(suffixFloor, m.PrunedHeight)
+		}
+	}
+	sources := make([]*nodeclient.Candidate, 0, len(peers))
 	for _, peer := range peers {
 		m := peer.Tip.Metadata
 		if m.BestBlockHeight != head.BestBlockHeight || !bytes.Equal(m.BestBlockHash, head.BestBlockHash) {
@@ -363,16 +451,22 @@ func (ix *Indexer) publish(ctx context.Context, s db.ChainState, peers []*nodecl
 			errs = append(errs, fmt.Errorf("indexer: height %d below peer archive floor %d", first, m.PrunedHeight))
 			continue
 		}
-		rows, err := ix.readRange(ctx, peer, peers, first, last, boundaries, reader)
+		if m.BestBlockHeight < last && m.BestBlockHeight+1 < suffixFloor {
+			errs = append(errs, fmt.Errorf("indexer: no selected-head peer covers height %d", m.BestBlockHeight+1))
+			continue
+		}
+		sources = append(sources, peer)
+	}
+	for i, peer := range sources {
+		readCtx, cancel := plan.peerContext(ctx, len(sources)-i)
+		rows, err := ix.readRange(readCtx, peer, peers, first, last, boundaries, plan)
+		if err == nil && replacement != nil {
+			err = checkReplacement(readCtx, peer, rows, replacement)
+		}
+		cancel()
 		if err != nil {
 			errs = append(errs, err)
 			continue
-		}
-		if replacement != nil {
-			if err := checkReplacement(ctx, peer, rows, replacement); err != nil {
-				errs = append(errs, err)
-				continue
-			}
 		}
 		anchor := peerAnchor(peers[0])
 		if last == head.BestBlockHeight {
@@ -388,14 +482,11 @@ func (ix *Indexer) publish(ctx context.Context, s db.ChainState, peers []*nodecl
 	return fmt.Errorf("indexer: cannot verify [%d,%d]: %w", first, last, errors.Join(errs...))
 }
 
-func (ix *Indexer) readRange(ctx context.Context, peer *nodeclient.Candidate, peers []*nodeclient.Candidate, first, last uint64, boundaries neighbors, reader *archiveReader) ([]db.IndexedBlock, error) {
+func (ix *Indexer) readRange(ctx context.Context, peer *nodeclient.Candidate, peers []*nodeclient.Candidate, first, last uint64, boundaries neighbors, plan readPlan) ([]db.IndexedBlock, error) {
 	archiveEnd := peer.Tip.Metadata.BestBlockHeight
 	var suffix []*nodeclient.Candidate
 	if archiveEnd < last {
 		suffix = suffixSources(peers, archiveEnd+1)
-		if len(suffix) == 0 {
-			return nil, fmt.Errorf("indexer: no selected-head peer covers height %d", archiveEnd+1)
-		}
 	}
 	spec := publicGenesis(peer.GenesisHash)
 	prev, err := boundaries.predecessor(ctx, peer, first, spec)
@@ -409,11 +500,14 @@ func (ix *Indexer) readRange(ctx context.Context, peer *nodeclient.Candidate, pe
 		end := min(last, start+ix.PageSize-1)
 		var verified []nodeclient.VerifiedBlock
 		if start > archiveEnd {
-			verified, err = readSuffix(ctx, suffix, start, end)
+			verified, err = plan.readSuffix(ctx, suffix, start, end)
 		} else {
 			end = min(end, archiveEnd)
-			verified, err = reader.page(ctx, peer, start, end)
-			if err == nil && archiveEnd < peers[0].Tip.Metadata.BestBlockHeight {
+			verified, err = plan.prefetch.page(ctx, peer, start, end)
+			if err != nil {
+				return nil, pageError(err)
+			}
+			if archiveEnd < peers[0].Tip.Metadata.BestBlockHeight {
 				err = checkArchiveHeaders(ctx, peer, peers, start, end, verified)
 			}
 		}
@@ -463,17 +557,19 @@ func suffixSources(peers []*nodeclient.Candidate, first uint64) []*nodeclient.Ca
 	return sources
 }
 
-func readSuffix(ctx context.Context, sources []*nodeclient.Candidate, from, to uint64) ([]nodeclient.VerifiedBlock, error) {
+func (plan readPlan) readSuffix(ctx context.Context, sources []*nodeclient.Candidate, from, to uint64) ([]nodeclient.VerifiedBlock, error) {
 	var errs []error
-	for _, p := range sources {
+	for i, p := range sources {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		rows, err := p.GetVerifiedRange(ctx, from, to)
+		readCtx, cancel := plan.peerContext(ctx, len(sources)-i)
+		rows, err := p.GetVerifiedRange(readCtx, from, to)
+		cancel()
 		if err == nil {
 			return rows, nil
 		}
-		errs = append(errs, err)
+		errs = append(errs, pageError(err))
 	}
 	return nil, fmt.Errorf("indexer: no verified suffix [%d,%d]: %w", from, to, errors.Join(errs...))
 }
@@ -503,6 +599,9 @@ func (ix *Indexer) Follow(ctx context.Context, pollInterval time.Duration) error
 		return err
 	}
 	if err := ix.checkPageSize(); err != nil {
+		return err
+	}
+	if err := ValidateFollowRetryTimeout(ix.FollowRetryTimeout); err != nil {
 		return err
 	}
 	if pollInterval <= 0 {

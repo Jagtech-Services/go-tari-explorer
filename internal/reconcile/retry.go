@@ -2,11 +2,9 @@ package reconcile
 
 import (
 	"context"
-	"errors"
 	"time"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"github.com/Jagtech-Services/go-tari-explorer/internal/nodeclient"
 )
 
 const maxRetries = 2
@@ -14,26 +12,7 @@ const maxRetries = 2
 // nodeclient wraps gRPC errors and can join a deadline with a validation
 // failure. Only retry if every underlying failure is transient.
 func transient(err error) bool {
-	return transportFailure(err, true)
-}
-
-// Splitting is stricter than retrying. An unavailable peer should not
-// receive extra requests. Inspect every leaf of a wrapped or joined error.
-func transportFailure(err error, allowUnavailable bool) bool {
-	switch e := err.(type) {
-	case interface{ Unwrap() []error }:
-		parts := e.Unwrap()
-		for _, part := range parts {
-			if !transportFailure(part, allowUnavailable) {
-				return false
-			}
-		}
-		return len(parts) > 0
-	case interface{ Unwrap() error }:
-		return transportFailure(e.Unwrap(), allowUnavailable)
-	}
-	code := status.Code(err)
-	return errors.Is(err, context.DeadlineExceeded) || code == codes.DeadlineExceeded || allowUnavailable && code == codes.Unavailable
+	return nodeclient.IsTransportFailure(err, true)
 }
 
 func pause(ctx context.Context, delay time.Duration) error {

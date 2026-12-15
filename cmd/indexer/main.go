@@ -26,6 +26,7 @@ func main() {
 	size := flag.Uint64("batch-size", indexer.BatchSize, "Heights per verified node request (1–20)")
 	prefetch := flag.Bool("prefetch", false, "Backfill only: read one page ahead on a single unpruned archive during append")
 	archiveTimeout := flag.Duration("archive-timeout", nodeclient.DefaultArchiveTimeout, "Backfill only: deadline per verified page from a pinned node (maximum 30s)")
+	followRetry := flag.Duration("follow-retry-timeout", indexer.DefaultFollowRetryTimeout, "Follow only: total budget for one retry after verified page timeout (0 disables, >2s through 30s)")
 	pollInterval := flag.Duration("poll-interval", 30*time.Second, "Follow mode: how often to check for new blocks")
 	network := flag.String("network", os.Getenv("TARI_EXPLORER_NETWORK"), "Expected Tari network byte, decimal (0 MainNet, 16 LocalNet, 38 Esmeralda)")
 	genesis := flag.String("genesis-hash", os.Getenv("TARI_EXPLORER_GENESIS_HASH"), "Trusted 64-character hex genesis hash. Set this or -network")
@@ -39,6 +40,12 @@ func main() {
 	if *size == 0 || *size > indexer.BatchSize || *archiveTimeout <= 0 || *archiveTimeout > nodeclient.MaxArchiveTimeout ||
 		*mode != "backfill" && (*prefetch || *archiveTimeout != nodeclient.DefaultArchiveTimeout) {
 		log.Fatal("indexer: invalid batch size, prefetch or archive timeout for this mode")
+	}
+	if err := indexer.ValidateFollowRetryTimeout(*followRetry); err != nil {
+		log.Fatal(err)
+	}
+	if *mode != "follow" && *followRetry != indexer.DefaultFollowRetryTimeout {
+		log.Fatal("indexer: -follow-retry-timeout requires follow mode")
 	}
 	if *depth > indexer.MaxReorgDepthLimit || *pollInterval <= 0 {
 		log.Fatal("indexer: invalid reorg depth or polling interval")
@@ -92,6 +99,7 @@ func main() {
 	ix.GenesisHash = trusted
 	ix.PageSize = *size
 	ix.Prefetch = *prefetch
+	ix.FollowRetryTimeout = *followRetry
 	ix.MaxReorgDepth = *depth
 	ix.BootstrapHeight = *from
 
